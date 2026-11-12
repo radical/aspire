@@ -175,7 +175,7 @@ The npm release path validates Windows, Linux, and macOS install summaries, publ
 
 ### WinGet ESRP preparation
 
-The default WinGet release path continues to submit with `wingetcreate`. For a stable-release dry run, setting `UseEsrpForWinGet=true` prepares the manifest tree under `manifests/m/Microsoft/Aspire/<version>`. It reuses the normal version and release-notes preparation, but does **not** call ESRP or submit a WinGet PR. The pipeline rejects this option when `DryRun=false`, before the release publishing jobs run.
+The default WinGet release path continues to submit with `wingetcreate`. For a stable-release dry run, setting `UseEsrpForWinGet=true` selects the independent `publish-winget-esrp.yml` template, which prepares the manifest tree under `manifests/m/Microsoft/Aspire/<version>` without running WinGet publishing or calling ESRP. It applies the normal version extraction and `ReleaseNotesUrl` rewrite to staged manifests. The pipeline rejects this option when `DryRun=false`, before the release publishing jobs run.
 
 ESRP submission is not configured. Before enabling it, confirm Aspire's WinGet onboarding, an authorized ESRP service connection and managed identity, required signing credentials and owner/approver configuration, and package ownership coordination with the WinGet team. Confirm the task inputs and whether the MicroBuild publishing wrapper supports this scenario. Ownership coordination can take several business days.
 

@@ -2360,11 +2360,10 @@ extends:
                     packageIdentifier: Microsoft.Aspire
                     dryRun: ${{ parameters.DryRun }}
               - ${{ if eq(parameters.UseEsrpForWinGet, true) }}:
-                - template: /eng/pipelines/templates/prepare-winget-esrp.yml@self
+                - template: /eng/pipelines/templates/publish-winget-esrp.yml@self
                   parameters:
                     manifestArtifactPath: $(Pipeline.Workspace)/winget/winget-manifests-stable
                     packageIdentifier: Microsoft.Aspire
-                    dryRun: ${{ parameters.DryRun }}
 
       # ===== STAGE 3: GITHUB TASKS =====
       # Three responsibilities, all running as (or against) the aspire-repo-bot
