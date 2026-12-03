@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 function Replace-Once([string] $Text, [string] $Before, [string] $After) {
+    # PowerShell here-strings preserve the checkout's line endings; the C# text is already LF.
+    $Before = $Before.Replace("`r`n", "`n")
+    $After = $After.Replace("`r`n", "`n")
     $start = $Text.IndexOf($Before, [StringComparison]::Ordinal)
     if ($start -lt 0 -or $start -ne $Text.LastIndexOf($Before, [StringComparison]::Ordinal)) {
         throw "Expected one instrumentation anchor: $Before"
