@@ -1,0 +1,35 @@
+name: Windows socket accept pilot (#22900)
+
+# Fork-only diagnostic. Do not merge; this is not a permanent CI lane.
+on:
+  push:
+    branches: [windows-socket-accept-diagnosis]
+
+permissions:
+  contents: read
+
+jobs:
+  socket-accept:
+    if: github.repository == 'radical/aspire'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - name: Check out guarded main and the diagnostic harness
+        id: guarded
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: guarded
+          persist-credentials: false
+      - name: Check out the exact failing main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 311137c280bd766b3be6325b1b246f253bc26f2d
+          path: historical
+          persist-credentials: false
+      - name: Run historical capacity test once
+        shell: pwsh
+        run: ./guarded/.github/scripts/invoke-windows-socket-accept-pilot.ps1 -Checkout historical -Historical
+      - name: Run guarded capacity test and guard controls once
+        if: ${{ !cancelled() && steps.guarded.outcome == 'success' }}
+        shell: pwsh
+        run: ./guarded/.github/scripts/invoke-windows-socket-accept-pilot.ps1 -Checkout guarded
