@@ -133,6 +133,8 @@ public class AzureSqlExtensionsTests(ITestOutputHelper testOutputHelper)
         const string databaseName = "persisted-db";
         const string password = "Test-Passw0rd!";
         const string persistedValue = "survives-recreation";
+        const string imageDigest = "c36cb405ed3bffa9f0a046213ee35a7f50915f7d651342ccc26f6f1b2a710671";
+        const string captureLabel = "aspire-sql-restart-diagnosis=true";
 
         string? volumeName = null;
 
@@ -145,7 +147,8 @@ public class AzureSqlExtensionsTests(ITestOutputHelper testOutputHelper)
             DockerUtils.AttemptDeleteDockerVolume(generatedVolumeName, throwOnFailure: true);
 
             var password1 = builder1.AddParameter("password", password, secret: true);
-            sql1.RunAsEmulator(container => container.WithPassword(password1).WithDataVolume(generatedVolumeName));
+            sql1.RunAsEmulator(container => container.WithPassword(password1).WithDataVolume(generatedVolumeName)
+                .WithImageSHA256(imageDigest).WithContainerRuntimeArgs("--label", captureLabel));
             var database1 = sql1.AddDatabase("db", databaseName);
 
             using (var app1 = builder1.Build())
@@ -165,6 +168,7 @@ public class AzureSqlExtensionsTests(ITestOutputHelper testOutputHelper)
                     """;
                 command.Parameters.AddWithValue("@value", persistedValue);
                 await command.ExecuteNonQueryAsync(databaseTimeout.Token);
+                testOutputHelper.WriteLine($"First container inserted sentinel: {persistedValue}");
 
                 await app1.StopAsync();
             }
@@ -172,7 +176,8 @@ public class AzureSqlExtensionsTests(ITestOutputHelper testOutputHelper)
             using var builder2 = TestDistributedApplicationBuilder.Create(testOutputHelper);
             var sql2 = builder2.AddAzureSqlServer("sql");
             var password2 = builder2.AddParameter("password", password, secret: true);
-            sql2.RunAsEmulator(container => container.WithPassword(password2).WithDataVolume(generatedVolumeName));
+            sql2.RunAsEmulator(container => container.WithPassword(password2).WithDataVolume(generatedVolumeName)
+                .WithImageSHA256(imageDigest).WithContainerRuntimeArgs("--label", captureLabel));
             var database2 = sql2.AddDatabase("db", databaseName);
 
             using (var app2 = builder2.Build())
@@ -187,7 +192,9 @@ public class AzureSqlExtensionsTests(ITestOutputHelper testOutputHelper)
                 await connection.OpenAsync(databaseTimeout.Token);
                 await using var command = connection.CreateCommand();
                 command.CommandText = "SELECT [Value] FROM [PersistenceCheck]";
-                Assert.Equal(persistedValue, await command.ExecuteScalarAsync(databaseTimeout.Token));
+                var actualValue = await command.ExecuteScalarAsync(databaseTimeout.Token);
+                testOutputHelper.WriteLine($"Replacement container read sentinel: {actualValue}");
+                Assert.Equal(persistedValue, actualValue);
 
                 await app2.StopAsync();
             }
