@@ -29,6 +29,7 @@ BANNER = "Application started."
 DCP_EXE = re.compile(r"/mywebapp1-[a-z0-9]+")
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,7}))?(?:Z|[+-]\d{2}:?[0-5]\d)")
 RAW_NAME = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_(out|err)")
+ANSI_SGR = re.compile(r"\x1b\[[0-9;:]*m")
 
 
 def stamp():
@@ -475,7 +476,8 @@ def main():
         if discovery_cleanup_gaps:
             status["discovery_cleanup_gaps"] = discovery_cleanup_gaps
         discovery, truncated, invalid_encoding = retain_log(scratch / "discovery.log", evidence / "discovery.log")
-        lines = [line.strip() for line in discovery.splitlines()]
+        # MTP can emit "\x1b[32mDiscovered 1 tests.\n\x1b[m\n"; remove only styling for matching.
+        lines = [line.strip() for line in ANSI_SGR.sub("", discovery).splitlines()]
         status["named_discovery"] = (
             status["discovery_exit"] == 0 and not (truncated or invalid_encoding) and lines.count(TEST_NAME) == 1
             and [line for line in lines if re.fullmatch(r"Discovered \d+ tests\.", line)] == ["Discovered 1 tests."]
