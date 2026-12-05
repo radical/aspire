@@ -25,6 +25,8 @@ FILTER = ["--filter-method", TEST_NAME, "--filter-not-trait", "quarantined=true"
           "--filter-not-trait", "outerloop=true"]
 LOG_LIMIT = 256 * 1024
 POLL_INTERVAL = 0.2
+READY_PROBE_INTERVAL = 5
+OBSERVATION_LIMIT = 400
 BANNER = "Application started."
 DCP_EXE = re.compile(r"/mywebapp1-[a-z0-9]+")
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,7}))?(?:Z|[+-]\d{2}:?[0-5]\d)")
@@ -179,16 +181,21 @@ class DcpEvidence:
         self.last_proc = None
         self.process_sampled = False
         self.probes = []
-        self.next_probe = {}
+        self.last_probe = {}
         self.probe_after = 0
         self.matched_http_ready = False
         self.invalid = False
         self.observations = 0
         self.gaps = set()
 
-    def record(self, kind, **data):
-        if self.observations >= 400 and kind != "summary":
+    def can_record_observation(self):
+        if self.observations >= OBSERVATION_LIMIT:
             self.gaps.add("diagnostic observation limit reached")
+            return False
+        return True
+
+    def record(self, kind, **data):
+        if kind != "summary" and not self.can_record_observation():
             return False
         self.observations += 1
         with (self.evidence / "readiness.jsonl").open("a", encoding="utf-8") as stream:
@@ -324,12 +331,14 @@ class DcpEvidence:
         if not pid or time.monotonic() < self.probe_after:
             return
         for address, port in sorted(self.endpoints):  # IPv4 first, without excluding IPv6.
-            # Once the app responds, do not keep exercising Kestrel. A newly
-            # discovered address still gets one sample.
-            if self.matched_http_ready and address in self.next_probe:
+            # A setup-time 200 can precede the TRX window. Keep sampling sparsely
+            # after readiness, with no delay for an address we haven't tried yet.
+            interval = READY_PROBE_INTERVAL if self.matched_http_ready else 1
+            last_probe = self.last_probe.get(address)
+            if last_probe is not None and time.monotonic() < last_probe + interval:
                 continue
-            if time.monotonic() < self.next_probe.get(address, 0):
-                continue
+            if not self.can_record_observation():
+                return
             started = stamp()
             try:
                 observation = probe(address, port)
@@ -339,7 +348,7 @@ class DcpEvidence:
                                "error": type(error).__name__, "http_200_nonempty_array": False}
             observation["dcp_running_pid_at_probe"] = pid
             self.matched_http_ready |= observation["http_200_nonempty_array"]
-            self.next_probe[address] = time.monotonic() + 1
+            self.last_probe[address] = time.monotonic()
             if self.record("https_probe", **observation):
                 self.probes.append(observation)
 
