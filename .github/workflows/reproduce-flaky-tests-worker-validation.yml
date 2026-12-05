@@ -1,0 +1,97 @@
+# One dispatch on the incident branch only: compares the factory test's log wait
+# with independent process and HTTPS observations for microsoft/aspire#19456.
+# Use this registered workflow's branch selector; no inputs or retries.
+name: Aspire factory timeout diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    if: github.repository == 'radical/aspire' && github.ref == 'refs/heads/hosting-test-timeout'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DOTNET_ROOT: ${{ github.workspace }}/incident/.dotnet
+      TEST_PROJECT: ${{ github.workspace }}/incident/tests/Aspire.Hosting.Testing.Tests/Aspire.Hosting.Testing.Tests.csproj
+    steps:
+      - name: Record runner and requested revisions
+        env:
+          PILOT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          mkdir evidence
+          machine=$(uname -m)
+          printf 'workflow_sha=%s\nincident_sha=%s\nrunner_arch=%s\nmachine=%s\n' \
+            "$PILOT_WORKFLOW_SHA" f78127d6deba38e5d27566627097faeb69f08cc2 "$RUNNER_ARCH" "$machine" \
+            > evidence/checkout.txt
+          printf '%s\n' '{"gap":"test step did not reach discovery; see the job log"}' > evidence/result.json
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$machine" = x86_64
+          echo "$DOTNET_ROOT" >> "$GITHUB_PATH"
+
+      - name: Checkout diagnostic helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: worker
+          sparse-checkout: .github/workflows/aspire-factory-timeout.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Checkout unchanged incident source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: f78127d6deba38e5d27566627097faeb69f08cc2
+          path: incident
+          persist-credentials: false
+
+      - name: Verify checkout identities
+        env:
+          PILOT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          source_sha=$(git --no-pager -C incident rev-parse HEAD)
+          helper_sha=$(git --no-pager -C worker rev-parse HEAD)
+          printf 'source_checkout=%s\nhelper_checkout=%s\n' "$source_sha" "$helper_sha" >> evidence/checkout.txt
+          test "$source_sha" = f78127d6deba38e5d27566627097faeb69f08cc2
+          test "$helper_sha" = "$PILOT_WORKFLOW_SHA"
+          source_status=$(git --no-pager -C incident status --porcelain)
+          test -z "$source_status"
+
+      - name: Build the test project with the incident CI settings
+        timeout-minutes: 16
+        working-directory: incident
+        run: ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false
+
+      - name: Prepare Linux test prerequisites
+        timeout-minutes: 2
+        working-directory: incident
+        env:
+          WSL_INTEROP: ''
+        run: |
+          status=0
+          ./dotnet.sh dev-certs https --trust || status=$?
+          # The incident run-tests.yml accepts partial trust on Linux.
+          if [[ "$status" != 0 && "$status" != 4 ]]; then
+            exit "$status"
+          fi
+          docker info --format '{{.ServerVersion}}'
+
+      - name: Discover and run exactly the factory test
+        timeout-minutes: 5
+        env:
+          NUGET_PACKAGES: ${{ github.workspace }}/incident/.packages
+          PLAYWRIGHT_INSTALLED: 'false'
+        run: python3 worker/.github/workflows/aspire-factory-timeout.py
+
+      - name: Upload scoped evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aspire-factory-timeout-ubuntu-x64
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
