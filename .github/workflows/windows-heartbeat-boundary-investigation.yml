@@ -1,0 +1,26 @@
+name: Windows Heartbeat boundary investigation
+
+on:
+  push:
+    branches:
+      - ankj/windows-post-test-process-init
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  test:
+    if: ${{ github.repository == 'radical/aspire' }}
+    name: Windows Heartbeat (${{ matrix.cleanup }})
+    strategy:
+      fail-fast: false
+      matrix:
+        cleanup: [existing, tree]
+    uses: ./.github/workflows/run-tests.yml
+    with:
+      os: windows-latest
+      testShortName: Hosting.Python-${{ matrix.cleanup }}
+      testProjectPath: tests/Aspire.Hosting.Python.Tests/Aspire.Hosting.Python.Tests.csproj
+      extraTestArgs: '--filter-not-trait "quarantined=true" --filter-not-trait "outerloop=true"'
+      heartbeatCleanupDiagnostic: ${{ matrix.cleanup }}

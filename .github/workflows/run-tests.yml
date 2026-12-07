@@ -46,6 +46,9 @@ on:
         required: false
         type: boolean
         default: false
+      heartbeatCleanupDiagnostic:
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -54,7 +57,12 @@ permissions:
 jobs:
 
   test:
-    if: ${{ github.repository == 'microsoft/aspire' }}
+    if: >-
+      ${{ github.repository == 'microsoft/aspire' ||
+          (github.repository == 'radical/aspire' &&
+           github.ref == 'refs/heads/ankj/windows-post-test-process-init' &&
+           inputs.os == 'windows-latest' &&
+           (inputs.heartbeatCleanupDiagnostic == 'existing' || inputs.heartbeatCleanupDiagnostic == 'tree')) }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     name: ${{ inputs.testShortName }} (${{ inputs.os }})
@@ -690,6 +698,7 @@ jobs:
         id: run-tests-windows
         shell: pwsh
         env:
+          HEARTBEAT_CLEANUP_DIAGNOSTIC: ${{ github.repository == 'radical/aspire' && inputs.heartbeatCleanupDiagnostic || '' }}
           ASPIRE__TEST__DCPLOGBASEPATH: ${{ github.workspace }}/testresults/dcp
           PLAYWRIGHT_INSTALLED: ${{ fromJson(inputs.properties).enablePlaywrightInstall != true && 'false' || 'true' }}
           TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: 'netaspireci.azurecr.io'
@@ -742,9 +751,80 @@ jobs:
             $testExitCode = $LASTEXITCODE
           }
           finally {
-            # Stop heartbeat monitor
+            $diagnostic = $env:HEARTBEAT_CLEANUP_DIAGNOSTIC
+            $children = @()
+            $cleanupError = $false
+            if ($diagnostic) {
+              # Emit the process evidence in the existing shell; later shell startup and artifact upload can both fail.
+              try {
+                $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+                $tree = @($processes | Where-Object { $_.ProcessId -eq $heartbeatProcess.Id })
+                for ($i = 0; $i -lt $tree.Count; $i++) {
+                  $parent = $tree[$i]
+                  $tree += @($processes | Where-Object {
+                    $_.ParentProcessId -eq $parent.ProcessId -and $_.CreationDate -ge $parent.CreationDate
+                  })
+                }
+                $children = @($tree | Select-Object -Skip 1)
+                Write-Host "Heartbeat cleanup ${diagnostic}: root $($heartbeatProcess.Id); descendants before stop: $($children | ForEach-Object { "$($_.Name):$($_.ProcessId)" })"
+              } catch {
+                Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: cannot read the initial process tree: $_"
+              }
+            }
+
             if ($heartbeatProcess -and !$heartbeatProcess.HasExited) {
-              $heartbeatProcess | Stop-Process -Force -ErrorAction SilentlyContinue
+              if ($diagnostic -eq 'tree') {
+                try {
+                  $heartbeatProcess.Kill($true)
+                } catch {
+                  $cleanupError = $true
+                  Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: process-tree stop failed: $_"
+                }
+              } else {
+                $heartbeatProcess | Stop-Process -Force -ErrorAction SilentlyContinue
+              }
+            }
+
+            if ($diagnostic -and !$cleanupError) {
+              if ($children.Count -eq 0) {
+                Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: no descendants observed before stop."
+              } else {
+                try {
+                  if ($heartbeatProcess.WaitForExit(5000)) {
+                    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+                    $remaining = foreach ($child in $children) {
+                      try {
+                        $process = [System.Diagnostics.Process]::GetProcessById($child.ProcessId)
+                      } catch [System.ArgumentException] {
+                        continue
+                      }
+
+                      try {
+                        # Windows reports the same start time to CIM at microsecond precision.
+                        $startTicks = $process.StartTime.ToUniversalTime().Ticks
+                        if ($startTicks - ($startTicks % 10) -ne $child.CreationDate.ToUniversalTime().Ticks) {
+                          continue
+                        }
+                        $waitMs = if ($diagnostic -eq 'tree') { [Math]::Max(0, 5000 - [int]$timer.ElapsedMilliseconds) } else { 0 }
+                        if (!$process.WaitForExit($waitMs)) {
+                          $child
+                        }
+                      } catch [System.InvalidOperationException] {
+                        if (!$process.HasExited) {
+                          throw
+                        }
+                      } finally {
+                        $process.Dispose()
+                      }
+                    }
+                    Write-Host "Heartbeat cleanup ${diagnostic}: root exited; surviving original descendants: $($remaining | ForEach-Object { "$($_.Name):$($_.ProcessId)" })"
+                  } else {
+                    Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: root did not exit within five seconds."
+                  }
+                } catch {
+                  Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: cannot confirm process exit: $_"
+                }
+              }
             }
           }
 
