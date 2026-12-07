@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   restart:
-    name: ${{ inputs.runner-index == 0 && 'Discover exact test' || 'Run and capture exactly once' }}
+    name: Run and capture exactly once
     if: >-
       ${{
         github.repository == 'radical/aspire' &&
@@ -54,13 +54,12 @@ jobs:
           if [[ "$CALLER_WORKFLOW_REF" != 'radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/sql-emulator-restart-diagnosis' ||
                 "$CALLER_OS" != ubuntu-latest || "$CALLER_PROJECT" != Hosting.Azure ||
                 "$CALLER_FILTER" != "--filter-method $TEST_NAME" || "$CALLER_ITERATIONS" != 1 ||
-                ( "$RUNNER_INDEX" != 0 && ! "$RUNNER_INDEX" =~ ^([1-9][0-9]?|100)$ ) ]]; then
+                ! "$RUNNER_INDEX" =~ ^([1-9][0-9]?|100)$ ]]; then
             echo '::error::SQL diagnosis requires the exact workflow, runner, test selector, and single iteration.'
             exit 1
           fi
 
       - name: Initialize runner evidence
-        if: inputs.runner-index != 0
         shell: bash
         run: |
           EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
@@ -77,13 +76,11 @@ jobs:
         env:
           WSL_INTEROP: ""
         run: |
-          if [[ "$RUNNER_INDEX" != 0 ]]; then
-            {
-              uname -sm
-              grep -E '^(ID|VERSION_ID)=' /etc/os-release
-            } > "$RUNNER_TEMP/sql-restart/evidence/native-host.txt"
-            docker version | tee "$RUNNER_TEMP/sql-restart/evidence/docker-version.txt"
-          fi
+          {
+            uname -sm
+            grep -E '^(ID|VERSION_ID)=' /etc/os-release
+          } > "$RUNNER_TEMP/sql-restart/evidence/native-host.txt"
+          docker version | tee "$RUNNER_TEMP/sql-restart/evidence/docker-version.txt"
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
@@ -93,33 +90,30 @@ jobs:
           ./dotnet.sh dev-certs https --trust || cert_status=$?
           if [[ $cert_status != 0 && $cert_status != 4 ]]; then exit "$cert_status"; fi
 
-      - name: Require exactly one discovered test before starting the matrix
-        if: inputs.runner-index == 0
+      - name: Require exactly one discovered test before the canary
+        if: inputs.runner-index == 1
         timeout-minutes: 3
         shell: bash
         env:
           NO_COLOR: "1"
         run: |
-          # Native MTP discovery mode requires --list-tests before the -- separator.
-          discovery=$(./dotnet.sh test --project "$TEST_PROJECT" --no-restore --no-build --no-launch-profile \
-            --list-tests -- --filter-method "$TEST_NAME" --filter-not-trait quarantined=true --filter-not-trait outerloop=true) || {
+          # Invoke the test host directly to get the MTP JSON protocol, not wrapper output.
+          test_dll="$GITHUB_WORKSPACE/artifacts/bin/Aspire.Hosting.Azure.Tests/Debug/net10.0/Aspire.Hosting.Azure.Tests.dll"
+          discovery=$(./dotnet.sh "$test_dll" --list-tests json --filter-method "$TEST_NAME" \
+            --filter-not-trait quarantined=true --filter-not-trait outerloop=true) || {
             echo "::error::Exact SQL test discovery command failed (exit $?). No tests will run."
             exit 1
           }
-          # MTP prints the FQN on its own indented line and ends with "Discovered 1 tests."
-          if ! awk -v exact="$TEST_NAME" '
-            { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-            $0 == exact { matches++ }
-            $0 == "Discovered 1 tests." { totals++ }
-            END { exit !(matches == 1 && totals == 1) }
-          ' <<< "$discovery"; then
+          if ! jq -es --arg exact "$TEST_NAME" '
+            length == 1 and (.[0] | .schemaVersion == 1 and
+              (.tests | type == "array" and length == 1 and .[0].displayName == $exact))
+          ' <<< "$discovery" > /dev/null; then
             echo '::error::Expected exactly one discovered SQL test with the configured FQN; no tests will run.'
             exit 1
           fi
           printf 'Discovered exactly one test: `%s`.\n' "$TEST_NAME" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Capture exact Aspire restart attempt and Docker lifecycles
-        if: inputs.runner-index != 0
         timeout-minutes: 16
         shell: bash
         env:
@@ -600,7 +594,8 @@ jobs:
           PY
 
       - name: Retain allowlisted Docker and Aspire evidence
-        if: ${{ always() && inputs.runner-index != 0 }}
+        if: always()
+        id: upload_evidence
         timeout-minutes: 4
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -608,3 +603,22 @@ jobs:
           path: ${{ runner.temp }}/sql-restart/evidence
           if-no-files-found: error
           retention-days: 7
+
+      - name: Require uploaded canary pass evidence
+        if: ${{ success() && inputs.runner-index == 1 }}
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload_evidence.outputs.artifact-id }}
+        run: |
+          EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::The canary upload did not return a positive artifact ID.'
+            exit 1
+          fi
+          if [[ ! -s "$EVIDENCE/runner-result.txt" ||
+                $(< "$EVIDENCE/runner-result.txt") != $'runner_index=1\nclassification=passed' ]] ||
+              ! jq -e --arg exact "$TEST_NAME" '.testName == $exact and .outcome == "Passed"' \
+                "$EVIDENCE/attempt-1/sql-restart-trx-result.json" > /dev/null; then
+            echo '::error::The canary artifact is missing exact passing test evidence.'
+            exit 1
+          fi

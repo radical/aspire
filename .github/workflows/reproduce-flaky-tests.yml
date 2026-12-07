@@ -132,16 +132,20 @@ jobs:
           IFS=',' read -ra OSES <<< "${{ env.TARGET_OSES }}"
           RUNNERS=${{ env.RUNNERS_PER_OS }}
 
-          if [[ "$GITHUB_REPOSITORY" == radical/aspire && ( "$TARGET_OSES" != ubuntu-latest || "$RUNNERS" != 100 ) ]]; then
-            echo '::error::SQL diagnosis requires exactly 100 ubuntu-latest runners.'
-            exit 1
+          FIRST=1
+          if [[ "$GITHUB_REPOSITORY" == radical/aspire ]]; then
+            if [[ "$TARGET_OSES" != ubuntu-latest || "$RUNNERS" != 100 ]]; then
+              echo '::error::SQL diagnosis requires exactly 100 ubuntu-latest runners.'
+              exit 1
+            fi
+            FIRST=2 # Runner #1 is the canary, not a fan-out job.
           fi
 
           ENTRIES=""
           TOTAL=0
           for os in "${OSES[@]}"; do
             os=$(echo "$os" | xargs)
-            for i in $(seq 1 "$RUNNERS"); do
+            for i in $(seq "$FIRST" "$RUNNERS"); do
               if [ -n "$ENTRIES" ]; then ENTRIES="$ENTRIES,"; fi
               ENTRIES="${ENTRIES}{\"os\":\"${os}\",\"index\":${i}}"
               TOTAL=$((TOTAL + 1))
@@ -149,9 +153,10 @@ jobs:
           done
 
           MATRIX="{\"include\":[${ENTRIES}]}"
+          PLANNED=$((TOTAL + FIRST - 1))
           {
             echo "matrix=$MATRIX"
-            echo "runner_count=$TOTAL"
+            echo "runner_count=$PLANNED"
             echo "test_project=$TEST_PROJECT"
             echo "test_filter=$TEST_FILTER"
             echo "iterations=$ITERATIONS_PER_RUNNER"
@@ -159,10 +164,10 @@ jobs:
 
           echo "Generated matrix: $TOTAL runners across ${#OSES[@]} OS(es)"
           echo "Each runner will execute ${{ env.ITERATIONS_PER_RUNNER }} iterations"
-          echo "Total test executions: $(( TOTAL * ${{ env.ITERATIONS_PER_RUNNER }} ))"
+          echo "Total test executions: $(( PLANNED * ${{ env.ITERATIONS_PER_RUNNER }} ))"
 
-  sql_discovery:
-    name: SQL restart exact-test discovery
+  sql_canary:
+    name: "SQL restart ubuntu-latest #1 (canary)"
     needs: setup
     if: >-
       ${{
@@ -176,7 +181,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/scratch-sql-emulator-restart.yml
     with:
-      runner-index: 0
+      runner-index: 1
       runner-label: ubuntu-latest
       test-project: ${{ needs.setup.outputs.test_project }}
       test-filter: ${{ needs.setup.outputs.test_filter }}
@@ -184,14 +189,14 @@ jobs:
 
   sql_reproduce:
     name: "SQL restart ${{ matrix.os }} #${{ matrix.index }}"
-    needs: [setup, sql_discovery]
+    needs: [setup, sql_canary]
     if: >-
       ${{
         github.repository == 'radical/aspire' &&
         github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
         github.event_name == 'workflow_dispatch' &&
         github.run_attempt == '1' &&
-        needs.sql_discovery.result == 'success'
+        needs.sql_canary.result == 'success'
       }}
     permissions:
       contents: read
@@ -515,7 +520,7 @@ jobs:
 
   sql_results:
     name: SQL restart matrix results
-    needs: [setup, sql_discovery, sql_reproduce]
+    needs: [setup, sql_canary, sql_reproduce]
     if: >-
       ${{
         always() &&
@@ -527,27 +532,28 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Summarize discovery and matrix outcomes
+      - name: Summarize canary and matrix outcomes
         shell: bash
         env:
           SETUP_RESULT: ${{ needs.setup.result }}
-          DISCOVERY_RESULT: ${{ needs.sql_discovery.result }}
+          CANARY_RESULT: ${{ needs.sql_canary.result }}
           MATRIX_RESULT: ${{ needs.sql_reproduce.result }}
           RUNNER_COUNT: ${{ needs.setup.outputs.runner_count }}
         run: |
           {
             echo '## SQL emulator restart diagnosis'
             echo
-            echo "Planned: ${RUNNER_COUNT:-unknown} ubuntu-latest Linux x64 runners × one exact test."
+            echo "Planned: ${RUNNER_COUNT:-unknown} ubuntu-latest Linux x64 runners (including the canary) × one exact test."
             echo
-            echo "| Matrix setup | Exact discovery | Test matrix |"
-            echo "|--------------|-----------------|-------------|"
-            echo "| $SETUP_RESULT | $DISCOVERY_RESULT | $MATRIX_RESULT |"
+            echo "| Matrix setup | Canary (#1) | Test matrix (#2–100) |"
+            echo "|--------------|-------------|----------------------|"
+            echo "| $SETUP_RESULT | $CANARY_RESULT | $MATRIX_RESULT |"
             echo
+            echo 'The matrix runs only after the canary passes with validated, uploaded evidence.'
             echo 'Check the `sql-restart-ubuntu-latest-*` artifacts for per-runner classifications.'
             echo 'Cancelled jobs or missing artifacts are not passing observations.'
             echo 'An exact LSA result requires a failed exact test after the first INSERT,'
             echo 'verified pinned images, same named volume and first lifecycle, and the exact'
             echo 'LSA status in the replacement container logs. A readiness failure alone does not qualify.'
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$SETUP_RESULT" == success && "$DISCOVERY_RESULT" == success && "$MATRIX_RESULT" == success ]]
+          [[ "$SETUP_RESULT" == success && "$CANARY_RESULT" == success && "$MATRIX_RESULT" == success ]]
