@@ -6,340 +6,500 @@ on:
     branches: [sql-emulator-restart-diagnosis]
     paths: [.github/workflows/scratch-sql-emulator-restart.yml]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   restart:
     if: github.repository == 'radical/aspire'
     runs-on: ubuntu-26.04
-    timeout-minutes: 24
+    timeout-minutes: 68
     env:
-      SQL_IMAGE: mcr.microsoft.com/mssql/azure-sql-db-server@sha256:c36cb405ed3bffa9f0a046213ee35a7f50915f7d651342ccc26f6f1b2a710671
+      TEST_PROJECT: ${{ github.workspace }}/tests/Aspire.Hosting.Azure.Tests/Aspire.Hosting.Azure.Tests.csproj
+      TEST_NAME: Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
+      DOTNET_ROOT: ${{ github.workspace }}/.dotnet
+      NUGET_PACKAGES: ${{ github.workspace }}/.packages
     steps:
-      - name: Compare Docker PID 1 stop with direct SQL child TERM
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify native Docker and build the selected test project
         timeout-minutes: 20
         shell: bash
+        env:
+          WSL_INTEROP: ""
         run: |
-          set -euo pipefail
-          evidence="$RUNNER_TEMP/sql-restart"
-          mkdir -p "$evidence"
+          EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
+          mkdir -p "$EVIDENCE"
+          docker version | tee "$EVIDENCE/docker-version.txt"
+          test "$(uname -m)" = x86_64
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
+          ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false
+          printf '%s\n' "$DOTNET_ROOT" >> "$GITHUB_PATH"
+          cert_status=0
+          ./dotnet.sh dev-certs https --trust || cert_status=$?
+          if [[ $cert_status != 0 && $cert_status != 4 ]]; then exit "$cert_status"; fi
 
-          docker_bounded() {
-            timeout --kill-after=5s 20s docker "$@"
-          }
+      - name: Capture exact Aspire restart attempts and Docker lifecycles
+        timeout-minutes: 42
+        shell: bash
+        env:
+          EVIDENCE: ${{ runner.temp }}/sql-restart/evidence
+          WORK: ${{ runner.temp }}/sql-restart/work
+        run: |
+          python3 - <<'PY'
+          from collections import deque
+          import datetime as dt
+          from itertools import islice
+          import json
+          import os
+          import pathlib
+          import re
+          import signal
+          import subprocess as sp
+          import threading
+          import time
+          import xml.etree.ElementTree as ET
 
-          platform=$(docker_bounded version --format '{{.Server.Os}}/{{.Server.Arch}}')
-          printf 'Docker server platform: %s\n' "$platform" | tee "$evidence/platform.txt"
-          if [[ $(uname -m) != x86_64 || $platform != linux/amd64 ]]; then
-            echo "::error::This diagnosis requires a native Linux x64 Docker engine."
-            exit 1
-          fi
-          docker_bounded version | tee -a "$evidence/platform.txt"
-          timeout --kill-after=5s 180s docker pull "$SQL_IMAGE" | tee "$evidence/pull.txt"
-          docker_bounded image inspect --format '{{json .}}' "$SQL_IMAGE" |
-            jq -r '"image=\(.Id) platform=\(.Os)/\(.Architecture) user=\(.Config.User) stopSignal=\(.Config.StopSignal // "SIGTERM (Docker default)")"' |
-            tee -a "$evidence/platform.txt"
-          [[ $(docker_bounded image inspect --format '{{.Os}}/{{.Architecture}}' "$SQL_IMAGE") == linux/amd64 ]]
-          image_id=$(docker_bounded image inspect --format '{{.Id}}' "$SQL_IMAGE")
+          test_name = os.environ["TEST_NAME"]
+          # Existing public fixture password; match literal, URL, JSON and XML spellings.
+          fixture_password = "Test-Passw0rd!"
+          def escaped_char(char):
+              code = ord(char)
+              return rf"(?:{re.escape(char)}|%{code:02x}|\\u{code:04x}|&#0*{code};|&#x0*{code:x};)"
 
-          secret=$(openssl rand -hex 24)
-          export MSSQL_SA_PASSWORD="Aa1!$secret"
-          export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"
-          echo "::add-mask::$MSSQL_SA_PASSWORD"
-          expected=survives-recreation
-
-          redact() {
-            sed "s/$MSSQL_SA_PASSWORD/[redacted]/g"
-          }
-
-          sql() {
-            local container=$1 database=$2 query=$3
-            timeout --kill-after=5s 15s docker exec -e SQLCMDPASSWORD "$container" /opt/mssql-tools18/bin/sqlcmd \
-              -S localhost -U sa -C -b -l 2 -h -1 -W -d "$database" -Q "$query"
-          }
-
-          wait_ready() {
-            local container=$1 result=$2 deadline=$((SECONDS + 120))
-            while (( SECONDS < deadline )); do
-              [[ $(docker_bounded inspect --format '{{.State.Running}}' "$container") == true ]] || return 1
-              if sql "$container" master 'SET NOCOUNT ON; SELECT 1;' 2>&1 | redact > "$result"; then
-                return 0
-              fi
-              sleep 2
-            done
-            return 1
-          }
-
-          capture_state() {
-            local container=$1 prefix=$2 status=0
-            docker_bounded inspect --format 'id={{.Id}} image={{.Image}} mounts={{json .Mounts}}' "$container" > "$prefix-identity.txt" || status=1
-            docker_bounded inspect --format '{{json .State}}' "$container" | redact > "$prefix-state.json" || status=1
-            timeout --kill-after=5s 20s docker logs --timestamps "$container" > "$prefix-stdout.log" 2> "$prefix-stderr.log" || status=1
-            redact < "$prefix-stdout.log" > "$prefix-stdout.redacted" && mv "$prefix-stdout.redacted" "$prefix-stdout.log" || return 1
-            redact < "$prefix-stderr.log" > "$prefix-stderr.redacted" && mv "$prefix-stderr.redacted" "$prefix-stderr.log" || return 1
-            printf 'capture_status=%s\n' "$status" > "$prefix-capture.txt"
-            return "$status"
-          }
-
-          capture_events() {
-            timeout --kill-after=5s 15s docker events --since "$since" --until "$(date +%s.%N)" \
-              --filter "container=$1" --filter event=kill --filter event=die \
-              --filter event=oom --filter event=stop --format '{{json .}}' \
-              > "$2-events.jsonl" 2> "$2-events.stderr.txt"
-          }
-
-          signal_sql_child() {
-            # The quoted script expands inside the container, not on the runner.
-            # shellcheck disable=SC2016
-            timeout --kill-after=5s 15s docker exec "$1" /bin/bash -c '
-              set -euo pipefail
-              identify() {
-                local directory=$1 key real effective _ parent="" command=""
-                [[ -r $directory/status && -r $directory/comm ]] || return 1
-                while read -r key real effective _; do
-                  case "$key" in
-                    PPid:) parent=$real ;;
-                    Uid:) [[ $real == "$EUID" && $effective == "$EUID" ]] || return 1 ;;
-                  esac
-                done < "$directory/status"
-                read -r command < "$directory/comm" || return 1
-                [[ $parent == 1 && $command == sqlservr ]]
-              }
-              candidates=()
-              for directory in /proc/[0-9]*; do
-                if identify "$directory"; then candidates+=("${directory##*/}"); fi
-              done
-              if [[ ${#candidates[@]} != 1 ]]; then
-                printf "ERROR: expected one same-user direct sqlservr child; found %s\n" "${#candidates[@]}" >&2
-                exit 1
-              fi
-              pid=${candidates[0]}
-              # /proc/PID/stat begins "PID (comm) state PPid ..."; starttime is
-              # field 22. With the parenthesized comm removed it is field 20.
-              stat=$(< "/proc/$pid/stat")
-              fields=${stat##*) }
-              read -r -a before <<< "$fields"
-              identify "/proc/$pid" || { echo "ERROR: target identity changed before TERM" >&2; exit 1; }
-              stat=$(< "/proc/$pid/stat")
-              fields=${stat##*) }
-              read -r -a after <<< "$fields"
-              [[ ${before[19]} == "${after[19]}" ]] || { echo "ERROR: target PID reused before TERM" >&2; exit 1; }
-              printf "target_pid=%s comm=sqlservr ppid=1 uid=%s starttime=%s signal=SIGTERM\n" "$pid" "$EUID" "${after[19]}"
-              # kill success proves kernel acceptance, not SQL handling or shutdown.
-              # A residual exit/PID-reuse race cannot be eliminated with Bash kill.
-              kill -TERM "$pid" || { echo "ERROR: TERM delivery failed (target may have exited)" >&2; exit 1; }
-              echo "delivery=kernel-accepted; shutdown=not-yet-proven"
-            '
-          }
-
-          run_arm() (
-            local arm=$1
-            local base="sql-restart-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arm"
-            local first="$base-first" second="$base-second" volume="$base-data"
-            local out="$evidence/$arm" since signal_since started elapsed wait_status signal_status=0
-            local proof=unknown readiness=not-observed sentinel=not-read lsa=unknown capture_status=0
-            local launcher_verified=false post_log_status=0
-            mkdir -p "$out" || return 1
-            since=$(date +%s.%N)
-
-            # Invoked indirectly by the EXIT trap.
-            # shellcheck disable=SC2329
-            cleanup() {
-              local status=$? container prefix slot inspect_status
-              local containers_to_remove=()
-              trap - EXIT
-              # Failure paths retain logs/state/events BEFORE any cleanup SIGKILL.
-              for slot in first second; do
-                if [[ $slot == first ]]; then container=$first; else container=$second; fi
-                prefix="$out/cleanup-$slot"
-                inspect_status=0
-                docker_bounded inspect --format '{{.Id}}' "$container" \
-                  > "$prefix-inspect-id.txt" 2> "$prefix-inspect.stderr.txt" || inspect_status=$?
-                if [[ $inspect_status == 0 ]]; then
-                  containers_to_remove+=("$container")
-                  if [[ ! -f "$out/$slot-capture.txt" ]]; then
-                    capture_state "$container" "$prefix" || { status=1; capture_status=1; }
-                  fi
-                  if [[ ! -f "$out/$slot-events.jsonl" ]]; then
-                    capture_events "$container" "$prefix" || { status=1; capture_status=1; }
-                  fi
-                elif [[ $inspect_status != 1 ]]; then
-                  echo "::warning::$arm: cleanup inspect failed with status $inspect_status; see $prefix-inspect.stderr.txt."
-                  containers_to_remove+=("$container")
-                  status=1
-                  capture_status=1
-                fi
-              done
-              echo "Cleanup starts after retained snapshots; cleanup kills are not shutdown evidence." > "$out/cleanup.txt"
-              for container in "${containers_to_remove[@]}"; do
-                timeout --kill-after=5s 20s docker container rm -f "$container" >> "$out/cleanup.txt" 2>&1 || status=1
-              done
-              timeout --kill-after=5s 20s docker volume rm "$volume" >> "$out/cleanup.txt" 2>&1 || status=1
-              printf 'arm=%s unforced_sql_exit=%s readiness=%s sentinel=%s lsa_signature=%s evidence_gaps=%s workflow_status=%s\n' \
-                "$arm" "$proof" "$readiness" "$sentinel" "$lsa" "$capture_status" "$status" | tee -a "$out/result.txt"
-              exit "$status"
-            }
-            trap cleanup EXIT
-            docker_bounded volume create "$volume" > "$out/volume.txt" || return 1
-            docker_bounded run -d --name "$first" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD \
-              --mount "type=volume,source=$volume,target=/var/opt/mssql" "$SQL_IMAGE" > "$out/first-id.txt" || return 1
-            first=$(cat "$out/first-id.txt")
-            docker_bounded exec "$first" sha256sum /opt/mssql/bin/launch_sqlservr.sh /opt/mssql/bin/init_custom_setup.sh \
-              > "$out/first-launcher-sha256.txt" || return 1
-            if diff -u <(printf '%s\n' \
-                'aeb1c71905fc3361f70f30e9cf62b4253f5ad3c13ff1918eb10a6f40fd91e437  /opt/mssql/bin/launch_sqlservr.sh' \
-                'ae5f7bd1e6ebdb2710b7156158017cb4bf4f8ded36cfeb326823c2e582c910c0  /opt/mssql/bin/init_custom_setup.sh') \
-                "$out/first-launcher-sha256.txt" > "$out/first-launcher-verification.txt"; then
-              launcher_verified=true
-            else
-              echo "::error::$arm: launcher scripts differ from the verified pinned-image scripts."
-              return 1
-            fi
-            if ! wait_ready "$first" "$out/first-ready.txt"; then
-              echo "::error::$arm: first SQL process did not become ready."
-              return 1
-            fi
-            sql "$first" master 'CREATE DATABASE [persisted-db];' 2>&1 | redact > "$out/create-database.txt" || return 1
-            sql "$first" persisted-db \
-              "SET NOCOUNT ON; CREATE TABLE [PersistenceCheck] ([Value] nvarchar(100) NOT NULL); INSERT INTO [PersistenceCheck] VALUES ('$expected'); SELECT [Value] FROM [PersistenceCheck];" \
-              2>&1 | redact > "$out/write.txt" || return 1
-            [[ $(tr -d '\r' < "$out/write.txt") == "$expected" ]] || {
-              echo "::error::$arm: first SQL process did not confirm the sentinel row."
-              return 1
-            }
-            capture_state "$first" "$out/first-before-signal" || capture_status=1
-            [[ $(docker_bounded inspect --format '{{.State.Running}}' "$first") == true ]] || return 1
-            signal_since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-            started=$SECONDS
-            printf 'requested_at=%s\n' "$signal_since" > "$out/signal.txt"
-            if [[ $arm == pid1 ]]; then
-              echo 'target_pid=1 signal=SIGTERM docker_timeout_seconds=10' >> "$out/signal.txt"
-              timeout --kill-after=5s 30s docker stop --timeout 10 "$first" >> "$out/signal.txt" 2>&1 || signal_status=$?
-            else
-              signal_sql_child "$first" >> "$out/signal.txt" 2>&1 || signal_status=$?
-            fi
-            printf 'signal_cli_status=%s signal_command_elapsed_seconds=%s\n' \
-              "$signal_status" "$((SECONDS - started))" >> "$out/signal.txt"
-            if [[ $signal_status != 0 ]]; then
-              echo "::warning::$arm: signal CLI failed; independently checking container exit."
-              capture_status=1
-            fi
-            # docker wait stdout is the container exit code; its CLI status is not.
-            wait_status=0
-            timeout --kill-after=5s 180s docker wait "$first" > "$out/first-wait-exit.txt" 2> "$out/first-wait.stderr.txt" || wait_status=$?
-            elapsed=$((SECONDS - started))
-            printf 'elapsed_seconds=%s wait_cli_status=%s observed_at=%s\n' \
-              "$elapsed" "$wait_status" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" >> "$out/signal.txt"
-            if [[ $wait_status != 0 ]]; then
-              echo "::warning::$arm: wait CLI failed; checking exact container state."
-              capture_status=1
-            fi
-            # Remount safety is independent of log/event capture or signal CLI status.
-            docker_bounded inspect --format '{"Id":{{json .Id}},"Image":{{json .Image}},"State":{{json .State}}}' \
-              "$first" > "$out/first-exit-proof.json" || return 1
-            if ! jq -e --arg id "$first" --arg image "$image_id" \
-                '.Id == $id and .Image == $image and .State.Running == false and .State.Status == "exited"' \
-                "$out/first-exit-proof.json" >/dev/null; then
-              echo "::error::$arm: exact first container has no confirmed exit; no replacement will mount this volume."
-              return 1
-            fi
-            if [[ $wait_status == 0 && $(cat "$out/first-wait-exit.txt") != "$(jq -r '.State.ExitCode' "$out/first-exit-proof.json")" ]]; then
-              echo "::error::$arm: independent wait and state exit codes disagree."
-              return 1
-            fi
-            capture_state "$first" "$out/first" || capture_status=1
-            capture_events "$first" "$out/first" || capture_status=1
-            timeout --kill-after=5s 20s docker logs --timestamps --since "$signal_since" "$first" 2>&1 |
-              redact > "$out/first-post-signal.log" || capture_status=1
-            # Verified launcher hashes above bind this interpretation to the exact
-            # image scripts: SQL's wait status is propagated, while MiniCP-first exit
-            # returns nonzero. Thus exit 0 corroborates SQL child success, not merely
-            # PID 1 success. Error 17148 only acknowledges stop handling:
-            # https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/mssqlserver-17148-database-engine-error
-            # Together these establish observed unforced SQL exit, NOT a guaranteed
-            # clean checkpoint or stronger durability proof.
-            grep -F "SQL Server is terminating in response to a 'stop' request" \
-              "$out/first-post-signal.log" > "$out/first-stop-acknowledgements.txt" || :
-            grep -Ei 'shut.?down|terminat|stop request|sigterm|Failed to flush deferred LSA' \
-              "$out/first-stdout.log" "$out/first-stderr.log" > "$out/first-shutdown-errors.txt" || :
-            if ! jq -se --arg code "$(jq -r '.State.ExitCode' "$out/first-exit-proof.json")" --arg id "$first" \
-                'any(.[]; .Action == "die" and .Actor.ID == $id and .Actor.Attributes.exitCode == $code)' \
-                "$out/first-events.jsonl" >/dev/null; then
-              echo "::error::$arm: missing matching Docker die event; shutdown proof is unknown."
-              capture_status=1
-            fi
-            if [[ $arm == pid1 ]] && ! jq -se \
-                'any(.[]; .Action == "kill" and
-                  ((.Actor.Attributes.signal // "") | tostring | test("^(15|SIGTERM|TERM)$")))' \
-                "$out/first-events.jsonl" >/dev/null; then
-              echo "::error::$arm: no Docker TERM delivery event was captured."
-              capture_status=1
-            fi
-            if [[ $capture_status == 0 && $launcher_verified == true ]] &&
-                jq -e '.State.ExitCode == 0 and .State.OOMKilled == false' "$out/first-exit-proof.json" >/dev/null &&
-                jq -se 'all(.[]; .Action != "oom" and
-                  (.Action != "kill" or ((.Actor.Attributes.signal // "") | tostring | test("^(9|SIGKILL|KILL)$") | not)))' \
-                  "$out/first-events.jsonl" >/dev/null &&
-                [[ -s "$out/first-stop-acknowledgements.txt" ]]; then
-              proof=observed
-            fi
-            echo "unforced_sql_exit=$proof" | tee "$out/result.txt"
-            docker_bounded rm "$first" > "$out/first-remove.txt" || return 1
-
-            local second_since
-            second_since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-            printf 'requested_start_at=%s\n' "$second_since" > "$out/second-start.txt"
-            docker_bounded run -d --name "$second" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD \
-              --mount "type=volume,source=$volume,target=/var/opt/mssql" "$SQL_IMAGE" > "$out/second-id.txt" || return 1
-            second=$(cat "$out/second-id.txt")
-            if ! wait_ready "$second" "$out/second-ready.txt"; then
-              readiness=failed
-              echo "::error::$arm: replacement SQL did not become ready."
-            else
-              readiness=ready
-              if ! sql "$second" persisted-db 'SET NOCOUNT ON; SELECT [Value] FROM [PersistenceCheck];' \
-                  2>&1 | redact > "$out/read.txt"; then
-                sentinel=read-failed
-                echo "::error::$arm: replacement SQL could not read the sentinel."
-              elif [[ $(tr -d '\r' < "$out/read.txt") != "$expected" ]]; then
-                sentinel=unexpected
-                echo "::error::$arm: replacement SQL returned an unexpected sentinel."
-              else
-                sentinel=retained
-              fi
-            fi
-            capture_state "$second" "$out/second" || capture_status=1
-            timeout --kill-after=5s 20s docker logs --timestamps --since "$second_since" "$second" 2>&1 |
-              redact > "$out/second-post-start.log" || post_log_status=$?
-            if grep -F 'Failed to flush deferred LSA registry changes; status=0xc0000001' \
-                "$out/second-post-start.log" > "$out/second-lsa-signature.txt"; then
-              lsa=observed
-            elif [[ $post_log_status == 0 ]]; then
-              lsa=not-observed
-            fi
-            if [[ $post_log_status != 0 ]]; then
-              capture_status=1
-            fi
-            printf 'unforced_sql_exit=%s readiness=%s sentinel=%s lsa_signature=%s (one pilot, not a causal conclusion or durability guarantee)\n' \
-              "$proof" "$readiness" "$sentinel" "$lsa" | tee -a "$out/result.txt"
-            [[ $readiness == ready && $sentinel == retained && $lsa == not-observed && $capture_status == 0 ]] || return 1
-            if [[ $arm == sql-child && $proof != observed ]]; then
-              echo "::error::Direct TERM did not establish observed unforced SQL exit; comparison is inconclusive."
-              return 1
-            fi
+          password = re.compile(("".join(map(escaped_char, fixture_password)) + "?").encode(), re.IGNORECASE)
+          print(f"::add-mask::{fixture_password}", flush=True)
+          digest = "c36cb405ed3bffa9f0a046213ee35a7f50915f7d651342ccc26f6f1b2a710671"
+          image_ref = re.compile(r"mcr\.microsoft\.com/mssql/azure-sql-db-server"
+                                 r"(?::[\w.-]+)?@sha256:" + digest)
+          # Select only identity and the data mount; do not emit the full inspect object.
+          inspect_format = ('{"id":{{json .Id}},"imageId":{{json .Image}},"imageRef":{{json .Config.Image}},'
+                            '"dataMounts":[{{$sep := ""}}{{range .Mounts}}{{if eq .Destination "/var/opt/mssql"}}'
+                            '{{$sep}}{"type":{{json .Type}},"name":{{json .Name}},"destination":{{json .Destination}}}'
+                            '{{$sep = ","}}{{end}}{{end}}]}')
+          docker_actions = {"create", "start", "kill", "die", "destroy", "oom"}
+          # docker logs --timestamps prefixes RFC3339Nano UTC (e.g. 2026-12-06T19:55:19.827376900Z).
+          log_timestamp = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z ")
+          shutdown = b"RecoveryUnit::Shutdown. IsOnline: 0"
+          lsa_failure = b"Failed to flush deferred LSA registry changes; status=0xc0000001"
+          write_marker = "First container inserted sentinel: survives-recreation"
+          read_marker = "Replacement container read sentinel: survives-recreation"
+          ansi = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])")
+          sensitive = re.compile(
+              r"connection[\s_-]*string|://[^\s/]+@|\bBearer\s+\S+|"
+              r"\b[\w.-]*(?:password|passwd|credential|authorization|secret|token|api[-_ ]?key)[\w.-]*\s*[:=]|"
+              r"\b(?:pwd|user[ _-]?id)\s*[:=]|"
+              r"\b(?:server|data source|initial catalog|database|user)\s*=[^;]*;",
+              re.IGNORECASE,
           )
+          diagnostic = re.compile(
+              r"\b(?:error|warning|fail(?:ed|ure)?|[\w.]*Exception|assert|cannot|not found|no such|"
+              r"denied|timeout|timed out|invalid|unrecognized|not supported|canceled|aborted)\b|^\s*at \S+",
+              re.IGNORECASE,
+          )
+          dcp_line = re.compile(r'=== DCP Log:|^(?=.*\blevel=)(?=.*\b(?:msg|logger)=)|'
+                                r'^\s*\{|^\s*[IWEF]\d{4}\s+\d\d:\d\d:\d\d', re.IGNORECASE)
+          level_field = re.compile(r"\blevel=\w+", re.IGNORECASE)
 
-          status=0
-          run_arm pid1 || status=1
-          run_arm sql-child || status=1
-          exit "$status"
+          def put(out, name, data):
+              if isinstance(data, str):
+                  data = data.encode()
+              (out / name).write_bytes(password.sub(b"[fixture password redacted]", data))
 
-      - name: Retain Docker and SQL evidence
-        timeout-minutes: 3
+          def safe_line(raw):
+              text = raw.decode("utf-8", errors="replace")
+              if "\x00" in text or "\ufffd" in text:
+                  return ""
+              text = ansi.sub("", text)
+              text = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).rstrip("\r\n")
+              if len(text) > 4096 or sensitive.search(text):
+                  return ""
+              return password.sub(b"[fixture password redacted]", text.encode()).decode()
+
+          def excerpts(lines, limit=20, first=False):
+              recognized = (text[:500] for raw in lines if (text := safe_line(raw))
+                            and not log_timestamp.match(text.encode()) and not dcp_line.search(text)
+                            and diagnostic.search(level_field.sub("", text)))
+              return list(islice(recognized, limit) if first else deque(recognized, maxlen=limit))
+
+          def console_lines(stream):
+              # Read from byte zero: a tail can start inside an unstructured forwarded DCP file.
+              # Fail closed at a long/binary line or the prefix limit rather than skip a hidden header.
+              remaining = 256 * 1024
+              while remaining:
+                  line = stream.readline(min(8193, remaining))
+                  if not line or len(line) > 8192 or (len(line) == remaining and not line.endswith(b"\n")):
+                      return
+                  try:
+                      text = ansi.sub("", line.decode("utf-8"))
+                  except UnicodeDecodeError:
+                      return
+                  if "\x00" in text or "=== DCP Log:" in text:
+                      return
+                  remaining -= len(line)
+                  yield line
+
+          def tail(path, test_output):
+              try:
+                  with path.open("rb") as stream:
+                      if test_output:
+                          return excerpts(console_lines(stream))
+                      start = max(0, stream.seek(0, os.SEEK_END) - 65536)
+                      stream.seek(start)
+                      if start:
+                          stream.readline()
+                      return excerpts(stream)
+              except OSError:
+                  return []
+
+          def save_diagnostics(raw, out, source, streams, name):
+              lines = []
+              for stream in streams:
+                  excerpt = tail(raw / f"{source}.{stream}", test_output=source == "test")
+                  if excerpt:
+                      lines.extend([f"[{stream}]", *excerpt])
+              if lines:
+                  put(out, name, "\n".join(lines) + "\n")
+
+          def stop_client(process):
+              if process.poll() is None:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=2)
+                  except sp.TimeoutExpired:
+                      process.kill()
+                      process.wait()
+
+          def arm_client(args, path):
+              with path.with_suffix(path.suffix + ".stdout").open("wb") as output, \
+                   path.with_suffix(path.suffix + ".stderr").open("wb") as error:
+                  return sp.Popen(args, stdout=output, stderr=error)
+
+          def capture_events(stream, closing, drained, raw, events, ids, clients, gaps):
+              try:
+                  for line in stream:
+                      event = json.loads(line)
+                      action = event["Action"]
+                      if action not in docker_actions:
+                          continue
+                      actor = event["Actor"]
+                      container = actor["ID"]
+                      timestamp = event["timeNano"]
+                      if not re.fullmatch(r"[a-f0-9]{64}", container) or type(timestamp) is not int or timestamp <= 0:
+                          raise ValueError("invalid event identity or timestamp")
+                      record = {"action": action, "id": container, "timeNano": timestamp}
+                      field = {"kill": "signal", "die": "exitCode"}.get(action)
+                      if field:
+                          value = actor["Attributes"].get(field)
+                          if isinstance(value, str) and re.fullmatch(r"(?:SIG[A-Z0-9]+|\d{1,3})", value):
+                              record[field] = value
+                          else:
+                              gaps.append(f"{action}-attribute-missing:{container}")
+                      events.append(record)
+                      if container not in ids:
+                          ids.append(container)
+                      if action == "start" and container not in clients and ids.index(container) < 2:
+                          followers = clients.setdefault(container, {})
+                          commands = {
+                              "logs": ["docker", "logs", "--follow", "--timestamps", container],
+                              "inspect": ["docker", "inspect", "--format", inspect_format, container],
+                          }
+                          for kind, args in commands.items():
+                              try:
+                                  followers[kind] = arm_client(args, raw / f"{container}.{kind}")
+                              except OSError as error:
+                                  gaps.append(f"{kind}-launch:{container}: {error.strerror} (errno {error.errno})")
+                      if action == "destroy" and len({e["id"] for e in events if e["action"] == "destroy"}) >= 2:
+                          drained.set()
+              except (OSError, TypeError, ValueError, KeyError):
+                  gaps.append("docker-event-read")
+              finally:
+                  if not closing.is_set():
+                      gaps.append("docker-event-stream-ended")
+                  drained.set()
+
+          def run_test(raw):
+              env = dict(os.environ, ASPIRE__TEST__DCPLOGBASEPATH=str(raw / "dcp"))
+              with (raw / "test.stdout").open("wb") as output, (raw / "test.stderr").open("wb") as error:
+                  test = sp.Popen(
+                      ["./dotnet.sh", "test", "--project", os.environ["TEST_PROJECT"],
+                       "--no-restore", "--no-build", "--no-launch-profile", "--",
+                       "--filter-method", test_name,
+                       "--filter-not-trait", "quarantined=true", "--filter-not-trait", "outerloop=true",
+                       "--timeout", "12m", "--report-trx", "--report-trx-filename", "sql-restart.trx",
+                       "--results-directory", str(raw)],
+                      env=env, start_new_session=True, stdout=output, stderr=error,
+                  )
+              try:
+                  return test.wait(timeout=13 * 60)
+              except sp.TimeoutExpired:
+                  # Backstop for a hung MTP client; do not issue a Docker lifecycle command.
+                  try:
+                      os.killpg(test.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  test.wait()
+                  return 124
+
+          def finish_clients(clients):
+              # Docker destroy can be observed before a following CLI flushes its final bytes.
+              deadline = time.monotonic() + 8
+              pending = {(container, kind): process for container, pair in clients.items()
+                         for kind, process in pair.items()}
+              statuses = {}
+              for key, process in pending.items():
+                  try:
+                      statuses[key] = str(process.wait(timeout=max(0, deadline - time.monotonic())))
+                  except sp.TimeoutExpired:
+                      statuses[key] = "forced-local-stop"
+              for key, process in pending.items():
+                  if statuses[key] == "forced-local-stop":
+                      stop_client(process)
+              return statuses
+
+          def inspect_mount(raw, out, role, container):
+              try:
+                  with (raw / f"{container}.inspect.stdout").open("rb") as stream:
+                      result = json.loads(stream.read(16384))
+                  identity = {}
+                  for key, pattern in {"id": r"[a-f0-9]{64}", "imageId": r"sha256:[a-f0-9]{64}",
+                                       "imageRef": r"[A-Za-z0-9][A-Za-z0-9/._:-]*(?:@sha256:[a-f0-9]{64})?"}.items():
+                      value = result.get(key)
+                      if isinstance(value, str) and len(value) <= 256 and re.fullmatch(pattern, value):
+                          identity[key] = value
+                  mounts = result.get("dataMounts")
+                  identity["dataMounts"] = [
+                      {"type": mount["type"], "name": mount["name"], "destination": mount["destination"]}
+                      for mount in mounts if mount.get("type") in {"volume", "bind", "tmpfs"}
+                      and isinstance(mount.get("name"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{0,255}", mount["name"])
+                      and mount.get("destination") == "/var/opt/mssql"
+                  ]
+                  put(out, f"{role}-mount.json", json.dumps(identity, indent=2) + "\n")
+                  if len(mounts) == 1 and len(identity["dataMounts"]) == 1:
+                      mount = identity["dataMounts"][0]
+                      if (identity.get("id") == container and "imageId" in identity
+                              and image_ref.fullmatch(identity.get("imageRef", ""))
+                              and mount["type"] == "volume" and mount["name"]):
+                          return mount["name"]
+              except (OSError, TypeError, ValueError, AttributeError):
+                  pass
+              return None
+
+          def docker_log_lines(raw, container):
+              for stream in ("stdout", "stderr"):
+                  path = raw / f"{container}.logs.{stream}"
+                  if path.exists():
+                      with path.open("rb") as log:
+                          for line in log:
+                              text = safe_line(line)
+                              match = log_timestamp.match(text.encode())
+                              if match:
+                                  whole = dt.datetime.fromisoformat(match[1].decode() + "+00:00")
+                                  timestamp = int(whole.timestamp()) * 10**9 + int((match[2] or b"").ljust(9, b"0"))
+                                  yield timestamp, text[:1000]
+
+          def save_sql_logs(raw, out, role, container, term, end, notes, gaps, complete):
+              logs = deque(maxlen=300)
+              observed, minicp, lsa = (deque(maxlen=20) for _ in range(3))
+              count = 0
+              try:
+                  for stamp, text in docker_log_lines(raw, container):
+                      logs.append((stamp, text))
+                      count += 1
+                      if role == "first" and term is not None and end is not None and term < stamp <= end:
+                          if shutdown.decode() in text:
+                              observed.append((stamp, text))
+                      elif role == "replacement":
+                          if "minicp" in text.lower():
+                              minicp.append((stamp, text))
+                          if lsa_failure.decode() in text:
+                              lsa.append((stamp, text))
+              except (OSError, ValueError):
+                  gaps.append(f"{role}-log-read")
+              if not logs:
+                  gaps.append(f"{role}-timestamped-logs-missing")
+              put(out, f"{role}-sql.log", "".join(text + "\n" for _, text in sorted(logs)))
+              notes.append(f"{role}_sql_log_omitted_lines={count - len(logs)}")
+              if role == "first":
+                  marker_count = len(observed) if observed or (term is not None and end is not None and complete and logs) else "unknown"
+                  notes.append(f"first_engine_marker_after_sigterm_before_die={marker_count}")
+                  put(out, "first-post-sigterm-engine.log", "".join(text + "\n" for _, text in sorted(observed)))
+              else:
+                  notes.append(f"replacement_minicp_lines={len(minicp)}")
+                  notes.append(f"replacement_exact_lsa_failure_lines={len(lsa)}")
+                  put(out, "replacement-minicp.log", "".join(text + "\n" for _, text in sorted(minicp)))
+                  put(out, "replacement-lsa.log", "".join(text + "\n" for _, text in sorted(lsa)))
+
+          def save_container(raw, out, role, container, events, statuses, notes, gaps):
+              lifecycle = [e for e in events if e["id"] == container]
+              times = [e["timeNano"] for e in lifecycle]
+              notes.append(f"{role}_id={container}")
+              for action in ("create", "start", "die", "destroy"):
+                  if sum(e["action"] == action for e in lifecycle) != 1:
+                      gaps.append(f"{role}-{action}")
+              actions = [e["action"] for e in lifecycle if e["action"] in {"create", "start", "die", "destroy"}]
+              if times != sorted(times) or actions != ["create", "start", "die", "destroy"]:
+                  gaps.append(f"{role}-lifecycle-order")
+              for kind in ("logs", "inspect"):
+                  status = statuses.get((container, kind), "not-launched")
+                  notes.append(f"{role}_{kind}_client={status}")
+                  if status != "0":
+                      gaps.append(f"{role}-{kind}-client:{status}")
+                  save_diagnostics(raw, out, f"{container}.{kind}", ("stderr",), f"{role}-{kind}-diagnostics.txt")
+              mount = inspect_mount(raw, out, role, container)
+              if mount is None:
+                  gaps.append(f"{role}-image-or-mount-not-verified")
+
+              term = first_stop_term(lifecycle)
+              end = event_time(lifecycle, "die")
+              if role == "first":
+                  notes.append(f"first_sigterm_observed={term is not None}")
+              save_sql_logs(raw, out, role, container, term, end, notes, gaps,
+                            statuses.get((container, "logs")) == "0")
+              return mount
+
+          def event_time(lifecycle, action):
+              return next((e["timeNano"] for e in lifecycle if e["action"] == action), None)
+
+          def first_stop_term(lifecycle):
+              start, end = (event_time(lifecycle, action) for action in ("start", "die"))
+              if start is None or end is None:
+                  return None
+              return next((e["timeNano"] for e in lifecycle if e.get("signal") in {"15", "SIGTERM"}
+                           and start <= e["timeNano"] <= end), None)
+
+          def verify_replacement_order(events, ids, notes, gaps):
+              if len(ids) < 2:
+                  return
+              first, replacement = ([e for e in events if e["id"] == container] for container in ids[:2])
+              die, destroy = (event_time(first, action) for action in ("die", "destroy"))
+              create, start = (event_time(replacement, action) for action in ("create", "start"))
+
+              def separation(earlier, later):
+                  return later - earlier if earlier is not None and later is not None else "unknown"
+
+              notes.extend([f"first_die_to_replacement_start_ns={separation(die, start)}",
+                            f"first_destroy_to_replacement_create_ns={separation(destroy, create)}"])
+              if die is not None and start is not None and die >= start:
+                  gaps.append("replacement-started-before-first-die-or-tied")
+              if all(event_time(lifecycle, action) is not None for lifecycle in (first, replacement)
+                     for action in ("create", "start", "die", "destroy")) and first_stop_term(first) is None:
+                  gaps.append("first-stop-sigterm-not-observed")
+
+          def save_trx(raw, out, notes, gaps):
+              path = raw / "sql-restart.trx"
+              try:
+                  if path.stat().st_size > 8 * 1024 * 1024:
+                      gaps.append("trx-over-size-limit")
+                      return None
+                  rows = ET.parse(path).findall("./{*}Results/{*}UnitTestResult")
+              except FileNotFoundError:
+                  gaps.append("trx-missing")
+                  return None
+              except (OSError, LookupError, ET.ParseError):
+                  gaps.append("trx-malformed-or-unreadable")
+                  return None
+              if list(raw.glob("*.trx")) != [path] or len(rows) != 1 or rows[0].get("testName") != test_name:
+                  gaps.append(f"trx-not-exact:rows={len(rows)}")
+                  return None
+              row = rows[0]
+              outcome = row.get("outcome")
+              if outcome not in {"Passed", "Failed", "Aborted", "Error", "Inconclusive", "NotExecuted", "Timeout"}:
+                  outcome = "Unknown"
+              stdout = {line.strip() for line in row.findtext("./{*}Output/{*}StdOut", default="").splitlines()}
+              result = {"testName": test_name, "outcome": outcome,
+                        "fixtureMarkers": [marker for marker in (write_marker, read_marker) if marker in stdout]}
+              timing_patterns = {
+                  "duration": r"(?:\d+\.)?\d\d:\d\d:\d\d(?:\.\d{1,9})?",
+                  "startTime": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)",
+                  "endTime": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)",
+              }
+              for key, pattern in timing_patterns.items():
+                  value = row.get(key, "")
+                  result[key] = value if len(value) <= 40 and re.fullmatch(pattern, value) else None
+              if outcome != "Passed":
+                  error = row.find("./{*}Output/{*}ErrorInfo")
+                  if error is not None:
+                      result["failureDetail"] = {}
+                      for field, key, limit in (("Message", "message", 6), ("StackTrace", "stackTrace", 12)):
+                          lines = error.findtext(f"./{{*}}{field}", default="").splitlines()
+                          result["failureDetail"][key] = excerpts((line.encode() for line in lines), limit, first=True)
+              # StdOut also carries raw forwarded DCP files. Never copy the original TRX or StdOut.
+              put(out, "sql-restart-trx-result.json", json.dumps(result, indent=2) + "\n")
+              notes.extend([f"trx_outcome={outcome}", f"fixture_write_marker={write_marker in stdout}",
+                            f"fixture_read_marker={read_marker in stdout}"])
+              if outcome not in {"Passed", "Failed"}:
+                  gaps.append("trx-outcome-incomplete")
+              if outcome == "Passed" and (write_marker not in stdout or read_marker not in stdout):
+                  gaps.append("passed-trx-missing-fixture-markers")
+              return outcome
+
+          def attempt(number):
+              out = pathlib.Path(os.environ["EVIDENCE"]) / f"attempt-{number}"
+              raw = pathlib.Path(os.environ["WORK"]) / f"attempt-{number}"
+              out.mkdir(parents=True)
+              raw.mkdir(parents=True)
+              events, ids, clients, gaps = [], [], {}, []
+              closing, drained = threading.Event(), threading.Event()
+              # The timestamped replay closes the race before the CLI subscribes, without delaying the test.
+              seconds, nanos = divmod(time.time_ns(), 10**9)
+              try:
+                  with (raw / "docker-events.stderr").open("wb") as error:
+                      stream = sp.Popen(
+                          ["docker", "events", "--since", f"{seconds}.{nanos:09}",
+                           "--filter", "type=container", "--filter", "label=aspire-sql-restart-diagnosis=true",
+                           "--format", "{{json .}}"],
+                          stdout=sp.PIPE, stderr=error,
+                      )
+              except OSError as error:
+                  put(out, "result.txt", f"capture_gap=docker-event-launch: docker events: {error.strerror} (errno {error.errno})\n")
+                  return False
+              with stream.stdout:
+                  reader = threading.Thread(
+                      target=capture_events, args=(stream.stdout, closing, drained, raw, events, ids, clients, gaps),
+                  )
+                  reader.start()
+                  try:
+                      test_exit = run_test(raw)
+                  except OSError as error:
+                      test_exit = 125
+                      gaps.append(f"test-launch: ./dotnet.sh: {error.strerror} (errno {error.errno})")
+                  finally:
+                      drained.wait(timeout=5)
+                      closing.set()
+                      stop_client(stream)
+                      reader.join()
+              statuses = finish_clients(clients)
+              put(out, "docker-events.jsonl", "".join(json.dumps(e) + "\n" for e in events))
+              save_diagnostics(raw, out, "docker-events", ("stderr",), "docker-events-diagnostics.txt")
+              notes = [f"mtp_exit={test_exit}"]
+              if len(ids) != 2:
+                  gaps.append(f"expected-two-container-ids:observed={len(ids)}")
+              mounts = [save_container(raw, out, role, container, events, statuses, notes, gaps)
+                        for role, container in zip(("first", "replacement"), ids)]
+              if len(mounts) == 2 and all(mounts) and mounts[0] != mounts[1]:
+                  gaps.append("data-mount-not-reused")
+              verify_replacement_order(events, ids, notes, gaps)
+              outcome = save_trx(raw, out, notes, gaps)
+              if test_exit != 0 or outcome != "Passed" or gaps:
+                  save_diagnostics(raw, out, "test", ("stdout", "stderr"), "test-diagnostics.txt")
+              put(out, "result.txt", "\n".join(notes + [f"capture_gap={gap}" for gap in gaps]) + "\n")
+              print(f"Attempt {number}: MTP exit {test_exit}, capture gaps {len(gaps)}; see result.txt.", flush=True)
+              return test_exit == 0 and outcome == "Passed" and not gaps
+
+          for number in range(1, 4):
+              if not attempt(number):
+                  raise SystemExit(1)
+          PY
+
+      - name: Retain allowlisted Docker and Aspire evidence
         if: always()
+        timeout-minutes: 4
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sql-emulator-restart-evidence
-          path: ${{ runner.temp }}/sql-restart
+          name: sql-emulator-aspire-restart-evidence
+          path: ${{ runner.temp }}/sql-restart/evidence
           if-no-files-found: error
           retention-days: 7
