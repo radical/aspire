@@ -4,7 +4,12 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Aspire.Cli.Tests.TestServices;
 using Sigstore;
 using Tuf;
@@ -87,13 +92,57 @@ public class SigstoreTrustRootDiagnosticTests
     [Theory]
     [InlineData(HttpRequestError.NameResolutionError, HttpStatusCode.ServiceUnavailable, "http-response")]
     [InlineData(HttpRequestError.NameResolutionError, null, "http-dns")]
-    [InlineData(HttpRequestError.SecureConnectionError, null, "http-tls; unknown")]
+    [InlineData(HttpRequestError.SecureConnectionError, null, "http-tls; unknown; tls-detail-unknown")]
     [InlineData(HttpRequestError.ConnectionError, null, "http-connect")]
     [InlineData(HttpRequestError.InvalidResponse, null, "http-other")]
     public async Task HttpAcquisitionFailureReportsFamilyWithoutRequestDetails(HttpRequestError error, HttpStatusCode? statusCode, string family)
     {
         var failure = new HttpRequestException(error, SensitiveMessage, new InvalidOperationException("private HTTP inner details"), statusCode);
         await AssertAcquisitionFailureAsync(failure, family, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AmbiguousAuthenticationFailureDoesNotReportCertificatePolicyRejection(bool nestedIo)
+    {
+        var exception = new AuthenticationException(SensitiveMessage, nestedIo ? new IOException(SensitiveMessage) : null);
+        var failure = new HttpRequestException(HttpRequestError.SecureConnectionError, SensitiveMessage, exception);
+        await AssertAcquisitionFailureAsync(failure, "http-tls; unknown; tls-detail-unknown", TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task DefaultCertificatePolicyRejectionReportsTlsDetail()
+    {
+        Assert.SkipUnless(OperatingSystem.IsMacOS(), "This control verifies the macOS runtime's TLS throw path.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var cancellationToken = timeout.Token;
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var now = DateTimeOffset.UtcNow;
+        using var certificate = request.CreateSelfSigned(now.AddDays(-1), now.AddDays(1));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = (IPEndPoint)listener.LocalEndpoint;
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+        var pendingRequest = client.GetAsync(new Uri($"https://127.0.0.1:{endpoint.Port}/"), cancellationToken);
+        using var connection = await listener.AcceptTcpClientAsync(cancellationToken);
+        using var server = new SslStream(connection.GetStream());
+        var handshake = server.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions { ServerCertificate = certificate }, cancellationToken);
+
+        try
+        {
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => pendingRequest);
+            Assert.Equal(HttpRequestError.SecureConnectionError, failure.HttpRequestError);
+            await AssertAcquisitionFailureAsync(failure, "http-tls; unknown; certificate-policy-rejected", cancellationToken);
+        }
+        finally
+        {
+            connection.Dispose();
+            await handshake.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        }
     }
 
     [Fact]
@@ -116,7 +165,7 @@ public class SigstoreTrustRootDiagnosticTests
         var diagnostic = new SigstoreTrustRootDiagnostic(provider);
         Assert.Same(failure, await Assert.ThrowsAsync<HttpRequestException>(() => diagnostic.GetTrustRootAsync(cancellationToken)));
         Assert.Same(ambient, Activity.Current);
-        Assert.Equal("Playwright provenance diagnostic: sigstore-rejected; trusted-root-acquisition; http-tls; metadata-refresh",
+        Assert.Equal("Playwright provenance diagnostic: sigstore-rejected; trusted-root-acquisition; http-tls; metadata-refresh; tls-detail-unknown",
             diagnostic.Format("sigstore-rejected"));
     }
 
@@ -409,7 +458,7 @@ public class SigstoreTrustRootDiagnosticTests
 
     private static void AssertTlsPhase(SigstoreTrustRootDiagnostic diagnostic, string phase)
     {
-        Assert.Equal($"Playwright provenance diagnostic: sigstore-rejected; trusted-root-acquisition; http-tls; {phase}",
+        Assert.Equal($"Playwright provenance diagnostic: sigstore-rejected; trusted-root-acquisition; http-tls; {phase}; tls-detail-unknown",
             diagnostic.Format("sigstore-rejected"));
     }
 

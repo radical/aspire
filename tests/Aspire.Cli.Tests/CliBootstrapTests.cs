@@ -240,11 +240,9 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         using var httpClient = new HttpClient();
 
         const string incidentVersion = "0.1.25";
-        // Use the live latest release in ordinary outerloop runs. Only the fork's dedicated
-        // reproduction worker pins the incident version to diagnose that package.
-        var captureDiagnostic = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
-            Environment.GetEnvironmentVariable("WORKER_WORKFLOW_REF") ==
-                "radical/aspire/.github/workflows/reproduce-flaky-tests-worker-validation.yml@refs/heads/main";
+        // Only the receipt-only workflow pins the incident version. Ordinary outerloop
+        // runs still verify the latest release.
+        var captureDiagnostic = IsPlaywrightProvenanceReproduction();
         var requestedVersion = captureDiagnostic ? incidentVersion : "latest";
 
         var package = await httpClient.GetFromJsonAsync<JsonElement>(
@@ -298,6 +296,11 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
             integrity,
             cancellationToken);
 
+        if (captureDiagnostic)
+        {
+            outputHelper.WriteLine("Playwright provenance verifier completed for @playwright/cli@0.1.25");
+        }
+
         if (diagnostic is not null && !result.IsVerified)
         {
             var stage = result.Outcome == ProvenanceVerificationOutcome.AttestationParseFailed
@@ -309,6 +312,10 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         }
 
         Assert.True(result.IsVerified, $"Provenance verification failed for {PlaywrightCliInstaller.PackageName}@{version}: {result.Outcome}");
+        if (captureDiagnostic)
+        {
+            outputHelper.WriteLine("Verified Playwright provenance for @playwright/cli@0.1.25");
+        }
 
         var context = host.Services.GetRequiredService<CliExecutionContext>();
         Assert.Equal(Path.Combine(aspireHome.FullName, "cache"), context.CacheDirectory.FullName);
@@ -327,6 +334,30 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
                 Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
             }
         }
+    }
+
+    [Theory]
+    [InlineData("true", "workflow_dispatch", "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/ankj/cif-playwright-provenance-diagnosis", true)]
+    [InlineData("true", "workflow_dispatch", "radical/aspire/.github/workflows/reproduce-flaky-tests-worker-validation.yml@refs/heads/main", false)]
+    [InlineData("true", "workflow_dispatch", "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/ANKJ/cif-playwright-provenance-diagnosis", false)]
+    [InlineData("true", "schedule", "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/ankj/cif-playwright-provenance-diagnosis", false)]
+    [InlineData(null, "workflow_dispatch", "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/ankj/cif-playwright-provenance-diagnosis", false)]
+    public void PlaywrightProvenancePinRequiresTheExactReceiptOnlyDispatch(string? actions, string? eventName, string workflowRef, bool expected)
+    {
+        using var actionsOverride = new EnvVarOverride("GITHUB_ACTIONS", actions);
+        using var eventOverride = new EnvVarOverride("GITHUB_EVENT_NAME", eventName);
+        using var workflowOverride = new EnvVarOverride("GITHUB_WORKFLOW_REF", workflowRef);
+        using var legacyOverride = new EnvVarOverride("WORKER_WORKFLOW_REF", "radical/aspire/.github/workflows/reproduce-flaky-tests-worker-validation.yml@refs/heads/main");
+
+        Assert.Equal(expected, IsPlaywrightProvenanceReproduction());
+    }
+
+    private static bool IsPlaywrightProvenanceReproduction()
+    {
+        return Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+            Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "workflow_dispatch" &&
+            Environment.GetEnvironmentVariable("GITHUB_WORKFLOW_REF") ==
+                "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/ankj/cif-playwright-provenance-diagnosis";
     }
 
     private static string ReadPlaywrightProvenanceStage(FileLoggerProvider fileLogger, string packageSpecifier)
