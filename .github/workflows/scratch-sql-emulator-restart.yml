@@ -6,155 +6,340 @@ on:
     branches: [sql-emulator-restart-diagnosis]
     paths: [.github/workflows/scratch-sql-emulator-restart.yml]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   restart:
     if: github.repository == 'radical/aspire'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 24
     env:
-      TEST_PROJECT: ${{ github.workspace }}/tests/Aspire.Hosting.Azure.Tests/Aspire.Hosting.Azure.Tests.csproj
-      TEST_NAME: Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
-      DOTNET_ROOT: ${{ github.workspace }}/.dotnet
-      NUGET_PACKAGES: ${{ github.workspace }}/.packages
+      SQL_IMAGE: mcr.microsoft.com/mssql/azure-sql-db-server@sha256:c36cb405ed3bffa9f0a046213ee35a7f50915f7d651342ccc26f6f1b2a710671
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Verify native Docker and build the selected test project
+      - name: Compare Docker PID 1 stop with direct SQL child TERM
+        timeout-minutes: 20
         shell: bash
-        env:
-          WSL_INTEROP: ""
         run: |
-          EVIDENCE="$RUNNER_TEMP/sql-restart"
-          mkdir -p "$EVIDENCE"
-          docker version | tee "$EVIDENCE/docker-version.txt"
-          test "$(uname -m)" = x86_64
-          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
-          ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false
-          printf '%s\n' "$DOTNET_ROOT" >> "$GITHUB_PATH"
-          cert_status=0
-          ./dotnet.sh dev-certs https --trust || cert_status=$?
-          if [[ $cert_status != 0 && $cert_status != 4 ]]; then exit "$cert_status"; fi
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/sql-restart"
+          mkdir -p "$evidence"
 
-      - name: Capture the single Aspire test and Docker lifecycle
-        shell: bash
-        env:
-          EVIDENCE: ${{ runner.temp }}/sql-restart
-          ASPIRE__TEST__DCPLOGBASEPATH: ${{ runner.temp }}/sql-restart/dcp
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import threading
-          import time
-          import xml.etree.ElementTree as ET
+          docker_bounded() {
+            timeout --kill-after=5s 20s docker "$@"
+          }
 
-          evidence = pathlib.Path(os.environ["EVIDENCE"])
-          test_name = os.environ["TEST_NAME"]
-          # This is the existing public test fixture password, not a workflow secret.
-          fixture_password = b"Test-Passw0rd!"
-          print(f"::add-mask::{fixture_password.decode()}", flush=True)
-          followers = {}
-          exits = {}
-          destroyed = set()
-          captured_both = threading.Event()
-          event_errors = []
+          platform=$(docker_bounded version --format '{{.Server.Os}}/{{.Server.Arch}}')
+          printf 'Docker server platform: %s\n' "$platform" | tee "$evidence/platform.txt"
+          if [[ $(uname -m) != x86_64 || $platform != linux/amd64 ]]; then
+            echo "::error::This diagnosis requires a native Linux x64 Docker engine."
+            exit 1
+          fi
+          docker_bounded version | tee -a "$evidence/platform.txt"
+          timeout --kill-after=5s 180s docker pull "$SQL_IMAGE" | tee "$evidence/pull.txt"
+          docker_bounded image inspect --format '{{json .}}' "$SQL_IMAGE" |
+            jq -r '"image=\(.Id) platform=\(.Os)/\(.Architecture) user=\(.Config.User) stopSignal=\(.Config.StopSignal // "SIGTERM (Docker default)")"' |
+            tee -a "$evidence/platform.txt"
+          [[ $(docker_bounded image inspect --format '{{.Os}}/{{.Architecture}}' "$SQL_IMAGE") == linux/amd64 ]]
+          image_id=$(docker_bounded image inspect --format '{{.Id}}' "$SQL_IMAGE")
 
-          def stop(process):
-              if process.poll() is None:
-                  process.terminate()
-                  try:
-                      process.wait(timeout=3)
-                  except subprocess.TimeoutExpired:
-                      process.kill()
-                      process.wait()
+          secret=$(openssl rand -hex 24)
+          export MSSQL_SA_PASSWORD="Aa1!$secret"
+          export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"
+          echo "::add-mask::$MSSQL_SA_PASSWORD"
+          expected=survives-recreation
 
-          with (evidence / "docker-events.stderr.txt").open("w") as stderr:
-              events = subprocess.Popen(
-                  ["docker", "events", "--since", str(time.time() - 1),
-                   "--filter", "type=container", "--filter", "label=aspire-sql-restart-diagnosis=true",
-                   "--format", "{{json .}}"],
-                  stdout=subprocess.PIPE, stderr=stderr, text=True,
-              )
+          redact() {
+            sed "s/$MSSQL_SA_PASSWORD/[redacted]/g"
+          }
 
-              def capture():
-                  try:
-                      with (evidence / "docker-events.jsonl").open("w", buffering=1) as output:
-                          for line in events.stdout:
-                              event = json.loads(line)
-                              output.write(line)
-                              actor = event["Actor"]
-                              container = actor["ID"]
-                              if event["Action"] == "start" and container not in followers:
-                                  print(f"Following SQL container {container}", flush=True)
-                                  with (evidence / f"sql-{container}.log").open("w") as log:
-                                      followers[container] = subprocess.Popen(
-                                          ["docker", "logs", "--follow", "--timestamps", container],
-                                          stdout=log, stderr=subprocess.STDOUT,
-                                      )
-                              if event["Action"] == "die":
-                                  exits[container] = actor["Attributes"]["exitCode"]
-                              if event["Action"] == "destroy":
-                                  destroyed.add(container)
-                                  if len(destroyed) >= 2:
-                                      captured_both.set()
-                  except (OSError, ValueError, KeyError) as error:
-                      event_errors.append(str(error))
+          sql() {
+            local container=$1 database=$2 query=$3
+            timeout --kill-after=5s 15s docker exec -e SQLCMDPASSWORD "$container" /opt/mssql-tools18/bin/sqlcmd \
+              -S localhost -U sa -C -b -l 2 -h -1 -W -d "$database" -Q "$query"
+          }
 
-              reader = threading.Thread(target=capture)
-              reader.start()
-              try:
-                  test = subprocess.run(
-                      ["./dotnet.sh", "test", "--project", os.environ["TEST_PROJECT"],
-                       "--no-restore", "--no-build", "--no-launch-profile", "--",
-                       "--filter-method", test_name,
-                       "--filter-not-trait", "quarantined=true", "--filter-not-trait", "outerloop=true",
-                       "--timeout", "12m",
-                       "--report-trx", "--report-trx-filename", "sql-restart.trx",
-                       "--results-directory", str(evidence)],
-                      check=False,
-                  )
-                  captured_both.wait(timeout=5)
-              finally:
-                  stop(events)
-                  reader.join()
-                  for follower in followers.values():
-                      stop(follower)
+          wait_ready() {
+            local container=$1 result=$2 deadline=$((SECONDS + 120))
+            while (( SECONDS < deadline )); do
+              [[ $(docker_bounded inspect --format '{{.State.Running}}' "$container") == true ]] || return 1
+              if sql "$container" master 'SET NOCOUNT ON; SELECT 1;' 2>&1 | redact > "$result"; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
 
-          for path in evidence.rglob("*"):
-              if path.is_file() and path.suffix in {".log", ".txt", ".trx", ".jsonl"}:
-                  data = path.read_bytes()
-                  if fixture_password in data:
-                      path.write_bytes(data.replace(fixture_password, b"[fixture password redacted]"))
+          capture_state() {
+            local container=$1 prefix=$2 status=0
+            docker_bounded inspect --format 'id={{.Id}} image={{.Image}} mounts={{json .Mounts}}' "$container" > "$prefix-identity.txt" || status=1
+            docker_bounded inspect --format '{{json .State}}' "$container" | redact > "$prefix-state.json" || status=1
+            timeout --kill-after=5s 20s docker logs --timestamps "$container" > "$prefix-stdout.log" 2> "$prefix-stderr.log" || status=1
+            redact < "$prefix-stdout.log" > "$prefix-stdout.redacted" && mv "$prefix-stdout.redacted" "$prefix-stdout.log" || return 1
+            redact < "$prefix-stderr.log" > "$prefix-stderr.redacted" && mv "$prefix-stderr.redacted" "$prefix-stderr.log" || return 1
+            printf 'capture_status=%s\n' "$status" > "$prefix-capture.txt"
+            return "$status"
+          }
 
-          rows = []
-          for trx in evidence.glob("*.trx"):
-              rows.extend(ET.parse(trx).findall(".//{*}UnitTestResult"))
-          if len(rows) != 1 or rows[0].get("testName") != test_name:
-              raise SystemExit(f"Expected one TRX row for the exact test; got {[row.get('testName') for row in rows]}")
-          outcome = rows[0].get("outcome")
-          print(f"Exact TRX result: {outcome}; Docker exits: {exits}")
-          missing_logs = [container for container in followers
-                          if not (evidence / f"sql-{container}.log").stat().st_size]
-          if event_errors or len(followers) != 2 or set(followers) != exits.keys() or missing_logs:
-              raise SystemExit(f"Incomplete SQL capture: started={list(followers)}, exits={exits}, "
-                               f"missing logs={missing_logs}, stream errors={event_errors}")
-          if outcome not in {"Passed", "Failed"}:
-              raise SystemExit(f"Exact test did not complete: {outcome}")
-          raise SystemExit(test.returncode if outcome == "Passed" else test.returncode or 1)
-          PY
+          capture_events() {
+            timeout --kill-after=5s 15s docker events --since "$since" --until "$(date +%s.%N)" \
+              --filter "container=$1" --filter event=kill --filter event=die \
+              --filter event=oom --filter event=stop --format '{{json .}}' \
+              > "$2-events.jsonl" 2> "$2-events.stderr.txt"
+          }
 
-      - name: Retain Docker and Aspire evidence
+          signal_sql_child() {
+            # The quoted script expands inside the container, not on the runner.
+            # shellcheck disable=SC2016
+            timeout --kill-after=5s 15s docker exec "$1" /bin/bash -c '
+              set -euo pipefail
+              identify() {
+                local directory=$1 key real effective _ parent="" command=""
+                [[ -r $directory/status && -r $directory/comm ]] || return 1
+                while read -r key real effective _; do
+                  case "$key" in
+                    PPid:) parent=$real ;;
+                    Uid:) [[ $real == "$EUID" && $effective == "$EUID" ]] || return 1 ;;
+                  esac
+                done < "$directory/status"
+                read -r command < "$directory/comm" || return 1
+                [[ $parent == 1 && $command == sqlservr ]]
+              }
+              candidates=()
+              for directory in /proc/[0-9]*; do
+                if identify "$directory"; then candidates+=("${directory##*/}"); fi
+              done
+              if [[ ${#candidates[@]} != 1 ]]; then
+                printf "ERROR: expected one same-user direct sqlservr child; found %s\n" "${#candidates[@]}" >&2
+                exit 1
+              fi
+              pid=${candidates[0]}
+              # /proc/PID/stat begins "PID (comm) state PPid ..."; starttime is
+              # field 22. With the parenthesized comm removed it is field 20.
+              stat=$(< "/proc/$pid/stat")
+              fields=${stat##*) }
+              read -r -a before <<< "$fields"
+              identify "/proc/$pid" || { echo "ERROR: target identity changed before TERM" >&2; exit 1; }
+              stat=$(< "/proc/$pid/stat")
+              fields=${stat##*) }
+              read -r -a after <<< "$fields"
+              [[ ${before[19]} == "${after[19]}" ]] || { echo "ERROR: target PID reused before TERM" >&2; exit 1; }
+              printf "target_pid=%s comm=sqlservr ppid=1 uid=%s starttime=%s signal=SIGTERM\n" "$pid" "$EUID" "${after[19]}"
+              # kill success proves kernel acceptance, not SQL handling or shutdown.
+              # A residual exit/PID-reuse race cannot be eliminated with Bash kill.
+              kill -TERM "$pid" || { echo "ERROR: TERM delivery failed (target may have exited)" >&2; exit 1; }
+              echo "delivery=kernel-accepted; shutdown=not-yet-proven"
+            '
+          }
+
+          run_arm() (
+            local arm=$1
+            local base="sql-restart-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arm"
+            local first="$base-first" second="$base-second" volume="$base-data"
+            local out="$evidence/$arm" since signal_since started elapsed wait_status signal_status=0
+            local proof=unknown readiness=not-observed sentinel=not-read lsa=unknown capture_status=0
+            local launcher_verified=false post_log_status=0
+            mkdir -p "$out" || return 1
+            since=$(date +%s.%N)
+
+            # Invoked indirectly by the EXIT trap.
+            # shellcheck disable=SC2329
+            cleanup() {
+              local status=$? container prefix slot inspect_status
+              local containers_to_remove=()
+              trap - EXIT
+              # Failure paths retain logs/state/events BEFORE any cleanup SIGKILL.
+              for slot in first second; do
+                if [[ $slot == first ]]; then container=$first; else container=$second; fi
+                prefix="$out/cleanup-$slot"
+                inspect_status=0
+                docker_bounded inspect --format '{{.Id}}' "$container" \
+                  > "$prefix-inspect-id.txt" 2> "$prefix-inspect.stderr.txt" || inspect_status=$?
+                if [[ $inspect_status == 0 ]]; then
+                  containers_to_remove+=("$container")
+                  if [[ ! -f "$out/$slot-capture.txt" ]]; then
+                    capture_state "$container" "$prefix" || { status=1; capture_status=1; }
+                  fi
+                  if [[ ! -f "$out/$slot-events.jsonl" ]]; then
+                    capture_events "$container" "$prefix" || { status=1; capture_status=1; }
+                  fi
+                elif [[ $inspect_status != 1 ]]; then
+                  echo "::warning::$arm: cleanup inspect failed with status $inspect_status; see $prefix-inspect.stderr.txt."
+                  containers_to_remove+=("$container")
+                  status=1
+                  capture_status=1
+                fi
+              done
+              echo "Cleanup starts after retained snapshots; cleanup kills are not shutdown evidence." > "$out/cleanup.txt"
+              for container in "${containers_to_remove[@]}"; do
+                timeout --kill-after=5s 20s docker container rm -f "$container" >> "$out/cleanup.txt" 2>&1 || status=1
+              done
+              timeout --kill-after=5s 20s docker volume rm "$volume" >> "$out/cleanup.txt" 2>&1 || status=1
+              printf 'arm=%s unforced_sql_exit=%s readiness=%s sentinel=%s lsa_signature=%s evidence_gaps=%s workflow_status=%s\n' \
+                "$arm" "$proof" "$readiness" "$sentinel" "$lsa" "$capture_status" "$status" | tee -a "$out/result.txt"
+              exit "$status"
+            }
+            trap cleanup EXIT
+            docker_bounded volume create "$volume" > "$out/volume.txt" || return 1
+            docker_bounded run -d --name "$first" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD \
+              --mount "type=volume,source=$volume,target=/var/opt/mssql" "$SQL_IMAGE" > "$out/first-id.txt" || return 1
+            first=$(cat "$out/first-id.txt")
+            docker_bounded exec "$first" sha256sum /opt/mssql/bin/launch_sqlservr.sh /opt/mssql/bin/init_custom_setup.sh \
+              > "$out/first-launcher-sha256.txt" || return 1
+            if diff -u <(printf '%s\n' \
+                'aeb1c71905fc3361f70f30e9cf62b4253f5ad3c13ff1918eb10a6f40fd91e437  /opt/mssql/bin/launch_sqlservr.sh' \
+                'ae5f7bd1e6ebdb2710b7156158017cb4bf4f8ded36cfeb326823c2e582c910c0  /opt/mssql/bin/init_custom_setup.sh') \
+                "$out/first-launcher-sha256.txt" > "$out/first-launcher-verification.txt"; then
+              launcher_verified=true
+            else
+              echo "::error::$arm: launcher scripts differ from the verified pinned-image scripts."
+              return 1
+            fi
+            if ! wait_ready "$first" "$out/first-ready.txt"; then
+              echo "::error::$arm: first SQL process did not become ready."
+              return 1
+            fi
+            sql "$first" master 'CREATE DATABASE [persisted-db];' 2>&1 | redact > "$out/create-database.txt" || return 1
+            sql "$first" persisted-db \
+              "SET NOCOUNT ON; CREATE TABLE [PersistenceCheck] ([Value] nvarchar(100) NOT NULL); INSERT INTO [PersistenceCheck] VALUES ('$expected'); SELECT [Value] FROM [PersistenceCheck];" \
+              2>&1 | redact > "$out/write.txt" || return 1
+            [[ $(tr -d '\r' < "$out/write.txt") == "$expected" ]] || {
+              echo "::error::$arm: first SQL process did not confirm the sentinel row."
+              return 1
+            }
+            capture_state "$first" "$out/first-before-signal" || capture_status=1
+            [[ $(docker_bounded inspect --format '{{.State.Running}}' "$first") == true ]] || return 1
+            signal_since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+            started=$SECONDS
+            printf 'requested_at=%s\n' "$signal_since" > "$out/signal.txt"
+            if [[ $arm == pid1 ]]; then
+              echo 'target_pid=1 signal=SIGTERM docker_timeout_seconds=10' >> "$out/signal.txt"
+              timeout --kill-after=5s 30s docker stop --timeout 10 "$first" >> "$out/signal.txt" 2>&1 || signal_status=$?
+            else
+              signal_sql_child "$first" >> "$out/signal.txt" 2>&1 || signal_status=$?
+            fi
+            printf 'signal_cli_status=%s signal_command_elapsed_seconds=%s\n' \
+              "$signal_status" "$((SECONDS - started))" >> "$out/signal.txt"
+            if [[ $signal_status != 0 ]]; then
+              echo "::warning::$arm: signal CLI failed; independently checking container exit."
+              capture_status=1
+            fi
+            # docker wait stdout is the container exit code; its CLI status is not.
+            wait_status=0
+            timeout --kill-after=5s 180s docker wait "$first" > "$out/first-wait-exit.txt" 2> "$out/first-wait.stderr.txt" || wait_status=$?
+            elapsed=$((SECONDS - started))
+            printf 'elapsed_seconds=%s wait_cli_status=%s observed_at=%s\n' \
+              "$elapsed" "$wait_status" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" >> "$out/signal.txt"
+            if [[ $wait_status != 0 ]]; then
+              echo "::warning::$arm: wait CLI failed; checking exact container state."
+              capture_status=1
+            fi
+            # Remount safety is independent of log/event capture or signal CLI status.
+            docker_bounded inspect --format '{"Id":{{json .Id}},"Image":{{json .Image}},"State":{{json .State}}}' \
+              "$first" > "$out/first-exit-proof.json" || return 1
+            if ! jq -e --arg id "$first" --arg image "$image_id" \
+                '.Id == $id and .Image == $image and .State.Running == false and .State.Status == "exited"' \
+                "$out/first-exit-proof.json" >/dev/null; then
+              echo "::error::$arm: exact first container has no confirmed exit; no replacement will mount this volume."
+              return 1
+            fi
+            if [[ $wait_status == 0 && $(cat "$out/first-wait-exit.txt") != "$(jq -r '.State.ExitCode' "$out/first-exit-proof.json")" ]]; then
+              echo "::error::$arm: independent wait and state exit codes disagree."
+              return 1
+            fi
+            capture_state "$first" "$out/first" || capture_status=1
+            capture_events "$first" "$out/first" || capture_status=1
+            timeout --kill-after=5s 20s docker logs --timestamps --since "$signal_since" "$first" 2>&1 |
+              redact > "$out/first-post-signal.log" || capture_status=1
+            # Verified launcher hashes above bind this interpretation to the exact
+            # image scripts: SQL's wait status is propagated, while MiniCP-first exit
+            # returns nonzero. Thus exit 0 corroborates SQL child success, not merely
+            # PID 1 success. Error 17148 only acknowledges stop handling:
+            # https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/mssqlserver-17148-database-engine-error
+            # Together these establish observed unforced SQL exit, NOT a guaranteed
+            # clean checkpoint or stronger durability proof.
+            grep -F "SQL Server is terminating in response to a 'stop' request" \
+              "$out/first-post-signal.log" > "$out/first-stop-acknowledgements.txt" || :
+            grep -Ei 'shut.?down|terminat|stop request|sigterm|Failed to flush deferred LSA' \
+              "$out/first-stdout.log" "$out/first-stderr.log" > "$out/first-shutdown-errors.txt" || :
+            if ! jq -se --arg code "$(jq -r '.State.ExitCode' "$out/first-exit-proof.json")" --arg id "$first" \
+                'any(.[]; .Action == "die" and .Actor.ID == $id and .Actor.Attributes.exitCode == $code)' \
+                "$out/first-events.jsonl" >/dev/null; then
+              echo "::error::$arm: missing matching Docker die event; shutdown proof is unknown."
+              capture_status=1
+            fi
+            if [[ $arm == pid1 ]] && ! jq -se \
+                'any(.[]; .Action == "kill" and
+                  ((.Actor.Attributes.signal // "") | tostring | test("^(15|SIGTERM|TERM)$")))' \
+                "$out/first-events.jsonl" >/dev/null; then
+              echo "::error::$arm: no Docker TERM delivery event was captured."
+              capture_status=1
+            fi
+            if [[ $capture_status == 0 && $launcher_verified == true ]] &&
+                jq -e '.State.ExitCode == 0 and .State.OOMKilled == false' "$out/first-exit-proof.json" >/dev/null &&
+                jq -se 'all(.[]; .Action != "oom" and
+                  (.Action != "kill" or ((.Actor.Attributes.signal // "") | tostring | test("^(9|SIGKILL|KILL)$") | not)))' \
+                  "$out/first-events.jsonl" >/dev/null &&
+                [[ -s "$out/first-stop-acknowledgements.txt" ]]; then
+              proof=observed
+            fi
+            echo "unforced_sql_exit=$proof" | tee "$out/result.txt"
+            docker_bounded rm "$first" > "$out/first-remove.txt" || return 1
+
+            local second_since
+            second_since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+            printf 'requested_start_at=%s\n' "$second_since" > "$out/second-start.txt"
+            docker_bounded run -d --name "$second" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD \
+              --mount "type=volume,source=$volume,target=/var/opt/mssql" "$SQL_IMAGE" > "$out/second-id.txt" || return 1
+            second=$(cat "$out/second-id.txt")
+            if ! wait_ready "$second" "$out/second-ready.txt"; then
+              readiness=failed
+              echo "::error::$arm: replacement SQL did not become ready."
+            else
+              readiness=ready
+              if ! sql "$second" persisted-db 'SET NOCOUNT ON; SELECT [Value] FROM [PersistenceCheck];' \
+                  2>&1 | redact > "$out/read.txt"; then
+                sentinel=read-failed
+                echo "::error::$arm: replacement SQL could not read the sentinel."
+              elif [[ $(tr -d '\r' < "$out/read.txt") != "$expected" ]]; then
+                sentinel=unexpected
+                echo "::error::$arm: replacement SQL returned an unexpected sentinel."
+              else
+                sentinel=retained
+              fi
+            fi
+            capture_state "$second" "$out/second" || capture_status=1
+            timeout --kill-after=5s 20s docker logs --timestamps --since "$second_since" "$second" 2>&1 |
+              redact > "$out/second-post-start.log" || post_log_status=$?
+            if grep -F 'Failed to flush deferred LSA registry changes; status=0xc0000001' \
+                "$out/second-post-start.log" > "$out/second-lsa-signature.txt"; then
+              lsa=observed
+            elif [[ $post_log_status == 0 ]]; then
+              lsa=not-observed
+            fi
+            if [[ $post_log_status != 0 ]]; then
+              capture_status=1
+            fi
+            printf 'unforced_sql_exit=%s readiness=%s sentinel=%s lsa_signature=%s (one pilot, not a causal conclusion or durability guarantee)\n' \
+              "$proof" "$readiness" "$sentinel" "$lsa" | tee -a "$out/result.txt"
+            [[ $readiness == ready && $sentinel == retained && $lsa == not-observed && $capture_status == 0 ]] || return 1
+            if [[ $arm == sql-child && $proof != observed ]]; then
+              echo "::error::Direct TERM did not establish observed unforced SQL exit; comparison is inconclusive."
+              return 1
+            fi
+          )
+
+          status=0
+          run_arm pid1 || status=1
+          run_arm sql-child || status=1
+          exit "$status"
+
+      - name: Retain Docker and SQL evidence
+        timeout-minutes: 3
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sql-emulator-aspire-restart-evidence
+          name: sql-emulator-restart-evidence
           path: ${{ runner.temp }}/sql-restart
           if-no-files-found: error
           retention-days: 7
