@@ -7,7 +7,7 @@ description: |
 
 on:
   workflow_run:
-    workflows: ["CI", "Outerloop Tests"]
+    workflows: ["CI", "Outerloop Tests", "Quarantined Tests", "Daily CLI Smoke Tests", "Deployment E2E Tests", "Update actionlint"]
     types: [completed]
     # Only analyze main builds while the workflow is being validated.
     branches: [main]
@@ -21,8 +21,8 @@ on:
 jobs:
   require-publication:
     runs-on: ubuntu-latest
-    # An explicit agent dependency makes this a downstream custom job in gh-aw.
-    # always() still checks skipped/failed publication, including agent failures.
+    # gh-aw also gates downstream custom jobs on detection success. Collection
+    # therefore checks unavailable scheduled analysis before the agent can skip.
     needs: [agent, collect-data, publish_data]
     if: always()
     permissions:
@@ -51,6 +51,7 @@ jobs:
           PUBLICATION_RESULT: ${{ needs.publish_data.result }}
           COLLECTION_STATUS: ${{ needs.collect-data.outputs.collection-status }}
           COLLECTION_RESULT: ${{ needs.collect-data.result }}
+          SOURCE_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           dotnet run --project tools/AnalyzeCiFailure/AnalyzeCiFailure.csproj --configuration Release -- \
             workflow check-completion
@@ -64,9 +65,8 @@ jobs:
           github.event.workflow_run.conclusion == 'failure'
           && (
             (github.event.workflow_run.name == 'CI' && github.event.workflow_run.run_attempt <= 3)
-            || (github.event.workflow_run.name == 'Outerloop Tests'
-                && github.event.workflow_run.event == 'schedule'
-                && github.event.workflow_run.run_attempt <= 4)
+            || (contains(fromJSON('["Outerloop Tests","Quarantined Tests","Daily CLI Smoke Tests","Deployment E2E Tests","Update actionlint"]'), github.event.workflow_run.name)
+                && github.event.workflow_run.event == 'schedule')
           )
         )
       )
@@ -143,6 +143,22 @@ jobs:
           path: ${{ steps.collect.outputs.diagnostics_dir }}
           if-no-files-found: ignore
           retention-days: 7
+      - name: Reject incomplete scheduled evidence
+        if: always() && steps.collect.outputs.collection_status == 'degraded' && github.event.workflow_run.event == 'schedule'
+        env:
+          HAS_WORK: ${{ steps.collect.outputs.has_work }}
+          COLLECTION_STATUS: ${{ steps.collect.outputs.collection_status }}
+          COLLECTION_RESULT: success
+          PUBLICATION_RESULT: skipped
+          SOURCE_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          dotnet run --project tools/AnalyzeCiFailure/AnalyzeCiFailure.csproj --configuration Release -- \
+            workflow check-completion
+      - name: Reject blocked scheduled analysis
+        if: always() && steps.collect.outputs.has_work == 'true' && github.event.workflow_run.event == 'schedule' && needs.activation.outputs.daily_ai_credits_exceeded == 'true'
+        run: |
+          echo "::error::Scheduled failure analysis was blocked by the daily AI credits guardrail. Check the activation logs and retry when capacity is available."
+          exit 1
 
 if: needs.collect-data.outputs.analysis-ready == 'true'
 
@@ -170,6 +186,9 @@ network:
     - github
 
 safe-outputs:
+  threat-detection:
+    # Scheduled failures have no parallel reporter; detector outages must fail the run.
+    continue-on-error: ${{ github.event.workflow_run.event != 'schedule' }}
   jobs:
     publish-data:
       name: "Publish analysis data and comment on PR"
@@ -209,6 +228,7 @@ safe-outputs:
           with:
             persist-credentials: false
             sparse-checkout: |
+              .github/workflows/analyze-ci-failure-publish.sh
               global.json
               NuGet.config
               tools/AnalyzeCiFailure/
@@ -225,16 +245,12 @@ safe-outputs:
             path: ci-failure-analysis/evidence/
         - name: Publish analysis history, issues, and PR comment
           id: publish
+          timeout-minutes: 120
           env:
             ANALYSIS_DIR: ${{ steps.download-analysis.outputs.download-path }}
             EVIDENCE_DIR: ${{ steps.download-evidence.outputs.download-path }}
-          # Shared validation runs in this process before any publication.
           run: |
-            dotnet run \
-              --project tools/AnalyzeCiFailure/AnalyzeCiFailure.csproj \
-              --configuration Release \
-              -- \
-              publish \
+            bash .github/workflows/analyze-ci-failure-publish.sh \
               --repo "$GITHUB_REPOSITORY" \
               --evidence-dir "$EVIDENCE_DIR" \
               --github-output "$GITHUB_OUTPUT" \
@@ -410,7 +426,7 @@ Always write only `/tmp/gh-aw/agent/proposal.json`:
 - Include every trusted job and structured test ref exactly once, with no omissions, additions or duplicates. Multiple executions stay separate even when names and diagnostics agree.
 - Test classifications are `flaky`, `code-issue` or `transient-infra`; job classifications follow the rules above. Preserve infrastructure-caused fixture failures as test observations rather than omitting them or labelling them flaky. Each infrastructure test must belong to an infrastructure job covered by an infrastructure cause; that job-level cause covers its observations without test refs. Reasons are single-line, at most 500 characters.
 - Do not repeat names, diagnostics, PR/scope/URL metadata, timestamps, overall verdict or redundant cause IDs. Validation derives the verdict and binds all collected facts without changing the proposal.
-- Include every distinct supported mechanism in `causes`, even above ten. The publisher uses individual cause issues through ten mechanisms and one aggregate run-level issue above ten. Use `[]` for PR deterministic-only failures. Cover every tracked job and flaky ref with compatible causes; overlapping compatible coverage is allowed.
+- Include every distinct supported mechanism in `causes`, even above ten. Scheduled sources use bounded individual-issue batches; other CI runs use one aggregate run-level issue above ten. Use `[]` for PR deterministic-only failures. Cover every tracked job and flaky ref with compatible causes; overlapping compatible coverage is allowed.
 
 ## Define a new cause only when no inspected prior record matches
 

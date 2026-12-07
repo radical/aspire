@@ -50,18 +50,18 @@ internal static class GitHubActionsIntegration
         ct.ThrowIfCancellationRequested();
     }
 
-    internal static void EnsureExpectedCompletion(string? hasRelevantFailures, string? publicationResult, string? collectionStatus, string? collectionResult)
+    internal static void EnsureExpectedCompletion(string? hasRelevantFailures, string? publicationResult, string? collectionStatus, string? collectionResult, string? sourceEvent)
     {
         if (hasRelevantFailures is not (null or "" or "true" or "false"))
         {
             throw new ValidationException("HAS_WORK must be true, false, or empty.");
         }
-        if (hasRelevantFailures == "true" && collectionStatus == "degraded" && collectionResult == "success")
+        if (hasRelevantFailures == "true" && sourceEvent != "schedule" && collectionStatus == "degraded" && collectionResult == "success")
         {
             Console.WriteLine("::notice::Collection completed with a limited-evidence report; complete diagnosis and publication were not authorized.");
             return;
         }
-        if (hasRelevantFailures == "true" && publicationResult != "success")
+        if (hasRelevantFailures == "true" && (publicationResult != "success" || collectionStatus == "degraded"))
         {
             throw new ValidationException("CI failure analysis did not reach an accepted terminal outcome " +
                 $"(collection status: {Display(DiagnosticTextSanitizer.Sanitize(collectionStatus ?? "", limit: 100))}; " +
