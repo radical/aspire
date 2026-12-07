@@ -26,6 +26,7 @@ using Microsoft.AspNetCore.InternalTesting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Sigstore;
 using Tuf;
 #if DEBUG
@@ -266,7 +267,25 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         var integrity = $"sha512-{Convert.ToBase64String(digest)}";
         Assert.Equal(distribution.GetProperty("integrity").GetString(), integrity);
 
-        var checker = host.Services.GetRequiredService<INpmProvenanceChecker>();
+        // The typed client registration uses the requested service type's short name.
+        using var diagnosticClient = captureDiagnostic
+            ? host.Services.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(INpmProvenanceChecker))
+            : null;
+        SigstoreTrustRootDiagnostic? diagnostic = null;
+        INpmProvenanceChecker checker;
+        if (diagnosticClient is not null)
+        {
+            diagnostic = new SigstoreTrustRootDiagnostic(host.Services.GetRequiredService<ITrustRootProvider>());
+            checker = new SigstoreNpmProvenanceChecker(
+                diagnosticClient,
+                new SigstoreVerifier(diagnostic),
+                host.Services.GetRequiredService<ILogger<SigstoreNpmProvenanceChecker>>());
+        }
+        else
+        {
+            checker = host.Services.GetRequiredService<INpmProvenanceChecker>();
+        }
+
         var result = await checker.VerifyProvenanceAsync(
             PlaywrightCliInstaller.PackageName,
             version,
@@ -279,14 +298,14 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
             integrity,
             cancellationToken);
 
-        if (captureDiagnostic && !result.IsVerified)
+        if (diagnostic is not null && !result.IsVerified)
         {
             var stage = result.Outcome == ProvenanceVerificationOutcome.AttestationParseFailed
                 ? ReadPlaywrightProvenanceStage(
                     host.Services.GetRequiredService<FileLoggerProvider>(),
                     $"{PlaywrightCliInstaller.PackageName}@{version}")
                 : "different-verification-outcome";
-            outputHelper.WriteLine($"Playwright provenance diagnostic: {stage}");
+            outputHelper.WriteLine(diagnostic.Format(stage));
         }
 
         Assert.True(result.IsVerified, $"Provenance verification failed for {PlaywrightCliInstaller.PackageName}@{version}: {result.Outcome}");
