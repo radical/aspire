@@ -2,24 +2,71 @@ name: Scratch Azure SQL emulator restart diagnosis
 
 # Investigation only. Do not merge this workflow into the upstream repository.
 on:
-  push:
-    branches: [sql-emulator-restart-diagnosis]
-    paths: [.github/workflows/scratch-sql-emulator-restart.yml]
+  workflow_call:
+    inputs:
+      runner-index:
+        required: true
+        type: number
+      runner-label:
+        required: true
+        type: string
+      test-project:
+        required: true
+        type: string
+      test-filter:
+        required: true
+        type: string
+      iterations:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   restart:
-    if: github.repository == 'radical/aspire'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 68
+    name: ${{ inputs.runner-index == 0 && 'Discover exact test' || 'Run and capture exactly once' }}
+    if: >-
+      ${{
+        github.repository == 'radical/aspire' &&
+        github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.run_attempt == '1'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       TEST_PROJECT: ${{ github.workspace }}/tests/Aspire.Hosting.Azure.Tests/Aspire.Hosting.Azure.Tests.csproj
       TEST_NAME: Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
       DOTNET_ROOT: ${{ github.workspace }}/.dotnet
       NUGET_PACKAGES: ${{ github.workspace }}/.packages
+      RUNNER_INDEX: ${{ inputs.runner-index }}
     steps:
+      - name: Validate exact SQL reproduction configuration
+        shell: bash
+        env:
+          CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          CALLER_OS: ${{ inputs.runner-label }}
+          CALLER_PROJECT: ${{ inputs.test-project }}
+          CALLER_FILTER: ${{ inputs.test-filter }}
+          CALLER_ITERATIONS: ${{ inputs.iterations }}
+        run: |
+          if [[ "$CALLER_WORKFLOW_REF" != 'radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/sql-emulator-restart-diagnosis' ||
+                "$CALLER_OS" != ubuntu-latest || "$CALLER_PROJECT" != Hosting.Azure ||
+                "$CALLER_FILTER" != "--filter-method $TEST_NAME" || "$CALLER_ITERATIONS" != 1 ||
+                ( "$RUNNER_INDEX" != 0 && ! "$RUNNER_INDEX" =~ ^([1-9][0-9]?|100)$ ) ]]; then
+            echo '::error::SQL diagnosis requires the exact workflow, runner, test selector, and single iteration.'
+            exit 1
+          fi
+
+      - name: Initialize runner evidence
+        if: inputs.runner-index != 0
+        shell: bash
+        run: |
+          EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
+          mkdir -p "$EVIDENCE"
+          printf 'runner_index=%s\nclassification=infrastructure-failure\n' "$RUNNER_INDEX" > "$EVIDENCE/runner-result.txt"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -30,9 +77,14 @@ jobs:
         env:
           WSL_INTEROP: ""
         run: |
-          EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
-          mkdir -p "$EVIDENCE"
-          docker version | tee "$EVIDENCE/docker-version.txt"
+          if [[ "$RUNNER_INDEX" != 0 ]]; then
+            {
+              uname -sm
+              grep -E '^(ID|VERSION_ID)=' /etc/os-release
+            } > "$RUNNER_TEMP/sql-restart/evidence/native-host.txt"
+            docker version | tee "$RUNNER_TEMP/sql-restart/evidence/docker-version.txt"
+          fi
+          test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
           ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false
@@ -41,8 +93,34 @@ jobs:
           ./dotnet.sh dev-certs https --trust || cert_status=$?
           if [[ $cert_status != 0 && $cert_status != 4 ]]; then exit "$cert_status"; fi
 
-      - name: Capture exact Aspire restart attempts and Docker lifecycles
-        timeout-minutes: 42
+      - name: Require exactly one discovered test before starting the matrix
+        if: inputs.runner-index == 0
+        timeout-minutes: 3
+        shell: bash
+        env:
+          NO_COLOR: "1"
+        run: |
+          # Native MTP discovery mode requires --list-tests before the -- separator.
+          discovery=$(./dotnet.sh test --project "$TEST_PROJECT" --no-restore --no-build --no-launch-profile \
+            --list-tests -- --filter-method "$TEST_NAME" --filter-not-trait quarantined=true --filter-not-trait outerloop=true) || {
+            echo "::error::Exact SQL test discovery command failed (exit $?). No tests will run."
+            exit 1
+          }
+          # MTP prints the FQN on its own indented line and ends with "Discovered 1 tests."
+          if ! awk -v exact="$TEST_NAME" '
+            { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+            $0 == exact { matches++ }
+            $0 == "Discovered 1 tests." { totals++ }
+            END { exit !(matches == 1 && totals == 1) }
+          ' <<< "$discovery"; then
+            echo '::error::Expected exactly one discovered SQL test with the configured FQN; no tests will run.'
+            exit 1
+          fi
+          printf 'Discovered exactly one test: `%s`.\n' "$TEST_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Capture exact Aspire restart attempt and Docker lifecycles
+        if: inputs.runner-index != 0
+        timeout-minutes: 16
         shell: bash
         env:
           EVIDENCE: ${{ runner.temp }}/sql-restart/evidence
@@ -282,7 +360,7 @@ jobs:
                       if (identity.get("id") == container and "imageId" in identity
                               and image_ref.fullmatch(identity.get("imageRef", ""))
                               and mount["type"] == "volume" and mount["name"]):
-                          return mount["name"]
+                          return identity["imageId"], mount["name"]
               except (OSError, TypeError, ValueError, AttributeError):
                   pass
               return None
@@ -314,7 +392,7 @@ jobs:
                       elif role == "replacement":
                           if "minicp" in text.lower():
                               minicp.append((stamp, text))
-                          if lsa_failure.decode() in text:
+                          if lsa_failure.decode() in text and (end is None or stamp <= end):
                               lsa.append((stamp, text))
               except (OSError, ValueError):
                   gaps.append(f"{role}-log-read")
@@ -331,6 +409,7 @@ jobs:
                   notes.append(f"replacement_exact_lsa_failure_lines={len(lsa)}")
                   put(out, "replacement-minicp.log", "".join(text + "\n" for _, text in sorted(minicp)))
                   put(out, "replacement-lsa.log", "".join(text + "\n" for _, text in sorted(lsa)))
+              return len(lsa)
 
           def save_container(raw, out, role, container, events, statuses, notes, gaps):
               lifecycle = [e for e in events if e["id"] == container]
@@ -356,9 +435,9 @@ jobs:
               end = event_time(lifecycle, "die")
               if role == "first":
                   notes.append(f"first_sigterm_observed={term is not None}")
-              save_sql_logs(raw, out, role, container, term, end, notes, gaps,
-                            statuses.get((container, "logs")) == "0")
-              return mount
+              lsa_lines = save_sql_logs(raw, out, role, container, term, end, notes, gaps,
+                                        statuses.get((container, "logs")) == "0")
+              return mount, lsa_lines
 
           def event_time(lifecycle, action):
               return next((e["timeNano"] for e in lifecycle if e["action"] == action), None)
@@ -434,11 +513,11 @@ jobs:
                   gaps.append("trx-outcome-incomplete")
               if outcome == "Passed" and (write_marker not in stdout or read_marker not in stdout):
                   gaps.append("passed-trx-missing-fixture-markers")
-              return outcome
+              return result
 
-          def attempt(number):
-              out = pathlib.Path(os.environ["EVIDENCE"]) / f"attempt-{number}"
-              raw = pathlib.Path(os.environ["WORK"]) / f"attempt-{number}"
+          def attempt():
+              out = pathlib.Path(os.environ["EVIDENCE"]) / "attempt-1"
+              raw = pathlib.Path(os.environ["WORK"]) / "attempt-1"
               out.mkdir(parents=True)
               raw.mkdir(parents=True)
               events, ids, clients, gaps = [], [], {}, []
@@ -455,7 +534,7 @@ jobs:
                       )
               except OSError as error:
                   put(out, "result.txt", f"capture_gap=docker-event-launch: docker events: {error.strerror} (errno {error.errno})\n")
-                  return False
+                  return "capture-gap"
               with stream.stdout:
                   reader = threading.Thread(
                       target=capture_events, args=(stream.stdout, closing, drained, raw, events, ids, clients, gaps),
@@ -477,29 +556,55 @@ jobs:
               notes = [f"mtp_exit={test_exit}"]
               if len(ids) != 2:
                   gaps.append(f"expected-two-container-ids:observed={len(ids)}")
-              mounts = [save_container(raw, out, role, container, events, statuses, notes, gaps)
-                        for role, container in zip(("first", "replacement"), ids)]
-              if len(mounts) == 2 and all(mounts) and mounts[0] != mounts[1]:
-                  gaps.append("data-mount-not-reused")
+              containers = [save_container(raw, out, role, container, events, statuses, notes, gaps)
+                            for role, container in zip(("first", "replacement"), ids)]
+              replacement_lsa_lines = 0
+              if len(containers) == 2:
+                  (first_identity, _), (replacement_identity, replacement_lsa_lines) = containers
+                  if first_identity is not None and replacement_identity is not None:
+                      if first_identity[0] != replacement_identity[0]:
+                          gaps.append("container-image-ids-differ")
+                      if first_identity[1] != replacement_identity[1]:
+                          gaps.append("data-mount-not-reused")
               verify_replacement_order(events, ids, notes, gaps)
-              outcome = save_trx(raw, out, notes, gaps)
-              if test_exit != 0 or outcome != "Passed" or gaps:
+              result = save_trx(raw, out, notes, gaps)
+              outcome = result["outcome"] if result else None
+              if (outcome == "Passed" and test_exit != 0) or (outcome == "Failed" and test_exit == 0):
+                  gaps.append("trx-and-mtp-exit-disagree")
+              if gaps:
+                  classification = "capture-gap"
+              elif outcome == "Passed":
+                  classification = "passed"
+              # A readiness error by itself is not this signature. The first INSERT must
+              # have succeeded, and LSA must be logged by the verified replacement.
+              elif replacement_lsa_lines and result["fixtureMarkers"] == [write_marker]:
+                  classification = "exact-lsa-failure"
+              else:
+                  classification = "other-test-failure"
+              if classification != "passed":
                   save_diagnostics(raw, out, "test", ("stdout", "stderr"), "test-diagnostics.txt")
               put(out, "result.txt", "\n".join(notes + [f"capture_gap={gap}" for gap in gaps]) + "\n")
-              print(f"Attempt {number}: MTP exit {test_exit}, capture gaps {len(gaps)}; see result.txt.", flush=True)
-              return test_exit == 0 and outcome == "Passed" and not gaps
+              return classification
 
-          for number in range(1, 4):
-              if not attempt(number):
-                  raise SystemExit(1)
+          evidence = pathlib.Path(os.environ["EVIDENCE"])
+          runner_index = int(os.environ["RUNNER_INDEX"])
+          def write_runner_result(classification):
+              put(evidence, "runner-result.txt", f"runner_index={runner_index}\nclassification={classification}\n")
+
+          write_runner_result("capture-gap")
+          classification = attempt()
+          write_runner_result(classification)
+          print(f"SQL restart runner #{runner_index}: {classification}; see diagnostic artifact.", flush=True)
+          if classification != "passed":
+              raise SystemExit(1)
           PY
 
       - name: Retain allowlisted Docker and Aspire evidence
-        if: always()
+        if: ${{ always() && inputs.runner-index != 0 }}
         timeout-minutes: 4
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sql-emulator-aspire-restart-evidence
+          name: sql-restart-ubuntu-latest-${{ inputs.runner-index }}
           path: ${{ runner.temp }}/sql-restart/evidence
           if-no-files-found: error
           retention-days: 7

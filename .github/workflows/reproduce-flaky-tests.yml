@@ -45,12 +45,36 @@ jobs:
 
   setup:
     name: Generate matrix
-    if: ${{ github.repository == 'microsoft/aspire' }}
+    if: >-
+      ${{
+        github.repository == 'microsoft/aspire' ||
+        (github.repository == 'radical/aspire' &&
+         github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
+         github.event_name == 'workflow_dispatch' &&
+         github.run_attempt == '1')
+      }}
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
       is_cli_e2e: ${{ steps.detect_cli_e2e.outputs.is_cli_e2e }}
+      test_project: ${{ steps.generate.outputs.test_project }}
+      test_filter: ${{ steps.generate.outputs.test_filter }}
+      iterations: ${{ steps.generate.outputs.iterations }}
+      runner_count: ${{ steps.generate.outputs.runner_count }}
     steps:
+      - name: Configure isolated SQL emulator diagnosis
+        if: github.repository == 'radical/aspire'
+        shell: bash
+        run: |
+          cat >> "$GITHUB_ENV" <<'EOF'
+          TEST_PROJECT=Hosting.Azure
+          TEST_FILTER=--filter-method Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
+          TARGET_OSES=ubuntu-latest
+          RUNNERS_PER_OS=100
+          ITERATIONS_PER_RUNNER=1
+          EOF
+
       - name: Validate configuration
         shell: bash
         run: |
@@ -108,22 +132,80 @@ jobs:
           IFS=',' read -ra OSES <<< "${{ env.TARGET_OSES }}"
           RUNNERS=${{ env.RUNNERS_PER_OS }}
 
+          if [[ "$GITHUB_REPOSITORY" == radical/aspire && ( "$TARGET_OSES" != ubuntu-latest || "$RUNNERS" != 100 ) ]]; then
+            echo '::error::SQL diagnosis requires exactly 100 ubuntu-latest runners.'
+            exit 1
+          fi
+
           ENTRIES=""
+          TOTAL=0
           for os in "${OSES[@]}"; do
             os=$(echo "$os" | xargs)
             for i in $(seq 1 "$RUNNERS"); do
               if [ -n "$ENTRIES" ]; then ENTRIES="$ENTRIES,"; fi
               ENTRIES="${ENTRIES}{\"os\":\"${os}\",\"index\":${i}}"
+              TOTAL=$((TOTAL + 1))
             done
           done
 
           MATRIX="{\"include\":[${ENTRIES}]}"
-          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          {
+            echo "matrix=$MATRIX"
+            echo "runner_count=$TOTAL"
+            echo "test_project=$TEST_PROJECT"
+            echo "test_filter=$TEST_FILTER"
+            echo "iterations=$ITERATIONS_PER_RUNNER"
+          } >> "$GITHUB_OUTPUT"
 
-          TOTAL=$(echo "$ENTRIES" | tr ',' '\n' | wc -l)
           echo "Generated matrix: $TOTAL runners across ${#OSES[@]} OS(es)"
           echo "Each runner will execute ${{ env.ITERATIONS_PER_RUNNER }} iterations"
           echo "Total test executions: $(( TOTAL * ${{ env.ITERATIONS_PER_RUNNER }} ))"
+
+  sql_discovery:
+    name: SQL restart exact-test discovery
+    needs: setup
+    if: >-
+      ${{
+        github.repository == 'radical/aspire' &&
+        github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.run_attempt == '1' &&
+        needs.setup.outputs.is_cli_e2e == 'false'
+      }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/scratch-sql-emulator-restart.yml
+    with:
+      runner-index: 0
+      runner-label: ubuntu-latest
+      test-project: ${{ needs.setup.outputs.test_project }}
+      test-filter: ${{ needs.setup.outputs.test_filter }}
+      iterations: ${{ needs.setup.outputs.iterations }}
+
+  sql_reproduce:
+    name: "SQL restart ${{ matrix.os }} #${{ matrix.index }}"
+    needs: [setup, sql_discovery]
+    if: >-
+      ${{
+        github.repository == 'radical/aspire' &&
+        github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.run_attempt == '1' &&
+        needs.sql_discovery.result == 'success'
+      }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    uses: ./.github/workflows/scratch-sql-emulator-restart.yml
+    with:
+      runner-index: ${{ matrix.index }}
+      runner-label: ${{ matrix.os }}
+      test-project: ${{ needs.setup.outputs.test_project }}
+      test-filter: ${{ needs.setup.outputs.test_filter }}
+      iterations: ${{ needs.setup.outputs.iterations }}
 
   build_cli_e2e_image:
     name: Build CLI E2E Docker image
@@ -430,3 +512,42 @@ jobs:
       - name: Fail if reproduce did not succeed
         if: ${{ needs.reproduce.result != 'success' }}
         run: exit 1
+
+  sql_results:
+    name: SQL restart matrix results
+    needs: [setup, sql_discovery, sql_reproduce]
+    if: >-
+      ${{
+        always() &&
+        github.repository == 'radical/aspire' &&
+        github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.run_attempt == '1'
+      }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Summarize discovery and matrix outcomes
+        shell: bash
+        env:
+          SETUP_RESULT: ${{ needs.setup.result }}
+          DISCOVERY_RESULT: ${{ needs.sql_discovery.result }}
+          MATRIX_RESULT: ${{ needs.sql_reproduce.result }}
+          RUNNER_COUNT: ${{ needs.setup.outputs.runner_count }}
+        run: |
+          {
+            echo '## SQL emulator restart diagnosis'
+            echo
+            echo "Planned: ${RUNNER_COUNT:-unknown} ubuntu-latest Linux x64 runners × one exact test."
+            echo
+            echo "| Matrix setup | Exact discovery | Test matrix |"
+            echo "|--------------|-----------------|-------------|"
+            echo "| $SETUP_RESULT | $DISCOVERY_RESULT | $MATRIX_RESULT |"
+            echo
+            echo 'Check the `sql-restart-ubuntu-latest-*` artifacts for per-runner classifications.'
+            echo 'Cancelled jobs or missing artifacts are not passing observations.'
+            echo 'An exact LSA result requires a failed exact test after the first INSERT,'
+            echo 'verified pinned images, same named volume and first lifecycle, and the exact'
+            echo 'LSA status in the replacement container logs. A readiness failure alone does not qualify.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$SETUP_RESULT" == success && "$DISCOVERY_RESULT" == success && "$MATRIX_RESULT" == success ]]
