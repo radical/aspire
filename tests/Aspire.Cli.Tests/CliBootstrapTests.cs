@@ -11,6 +11,7 @@ using Aspire.Cli.Agents.Playwright;
 using Aspire.Cli.Certificates;
 using Aspire.Cli.Commands;
 using Aspire.Cli.Configuration;
+using Aspire.Cli.Diagnostics;
 using Aspire.Cli.Interaction;
 using Aspire.Cli.Npm;
 using Aspire.Cli.Tests.Acquisition;
@@ -237,14 +238,24 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         var cancellationToken = timeout.Token;
         using var httpClient = new HttpClient();
 
-        // Intentionally use the live latest release in outerloop: recorded bundles cannot
-        // detect npm provenance changes that would break secure Playwright installation.
+        const string incidentVersion = "0.1.25";
+        // Use the live latest release in ordinary outerloop runs. Only the fork's dedicated
+        // reproduction worker pins the incident version to diagnose that package.
+        var captureDiagnostic = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+            Environment.GetEnvironmentVariable("WORKER_WORKFLOW_REF") ==
+                "radical/aspire/.github/workflows/reproduce-flaky-tests-worker-validation.yml@refs/heads/main";
+        var requestedVersion = captureDiagnostic ? incidentVersion : "latest";
+
         var package = await httpClient.GetFromJsonAsync<JsonElement>(
-            $"https://registry.npmjs.org/{Uri.EscapeDataString(PlaywrightCliInstaller.PackageName)}/latest",
+            $"https://registry.npmjs.org/{Uri.EscapeDataString(PlaywrightCliInstaller.PackageName)}/{requestedVersion}",
             cancellationToken);
         Assert.Equal(PlaywrightCliInstaller.PackageName, package.GetProperty("name").GetString());
         var version = package.GetProperty("version").GetString();
         Assert.False(string.IsNullOrEmpty(version));
+        if (captureDiagnostic)
+        {
+            Assert.Equal(incidentVersion, version);
+        }
         outputHelper.WriteLine($"Verifying {PlaywrightCliInstaller.PackageName}@{version}");
 
         var distribution = package.GetProperty("dist");
@@ -268,6 +279,16 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
             integrity,
             cancellationToken);
 
+        if (captureDiagnostic && !result.IsVerified)
+        {
+            var stage = result.Outcome == ProvenanceVerificationOutcome.AttestationParseFailed
+                ? ReadPlaywrightProvenanceStage(
+                    host.Services.GetRequiredService<FileLoggerProvider>(),
+                    $"{PlaywrightCliInstaller.PackageName}@{version}")
+                : "different-verification-outcome";
+            outputHelper.WriteLine($"Playwright provenance diagnostic: {stage}");
+        }
+
         Assert.True(result.IsVerified, $"Provenance verification failed for {PlaywrightCliInstaller.PackageName}@{version}: {result.Outcome}");
 
         var context = host.Services.GetRequiredService<CliExecutionContext>();
@@ -286,6 +307,55 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
             {
                 Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
             }
+        }
+    }
+
+    private static string ReadPlaywrightProvenanceStage(FileLoggerProvider fileLogger, string packageSpecifier)
+    {
+        try
+        {
+            // Drain the queued file writes while the test still owns the temporary Aspire home.
+            fileLogger.Dispose();
+            using var log = File.OpenRead(fileLogger.LogFilePath);
+            var bytes = new byte[(int)Math.Min(log.Length, 64 * 1024)];
+            var offset = log.Length - bytes.Length;
+            log.Position = offset;
+            log.ReadExactly(bytes);
+            using var lines = new StringReader(System.Text.Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+            if (offset > 0)
+            {
+                _ = lines.ReadLine();
+            }
+
+            string? stage = null;
+            while (lines.ReadLine() is { } line)
+            {
+                if (!CliLogFormat.TryParseFileLogLine(line, out var entry) ||
+                    entry.Category != nameof(SigstoreNpmProvenanceChecker))
+                {
+                    continue;
+                }
+
+                var observed = entry.Message switch
+                {
+                    var message when message == $"SLSA bundle extraction failed for {packageSpecifier}: AttestationParseFailed" => "registry-json",
+                    var message when message == $"Failed to deserialize Sigstore bundle for {packageSpecifier}" => "bundle-deserialization",
+                    var message when message.StartsWith($"Sigstore verification failed for {packageSpecifier}:", StringComparison.Ordinal) => "sigstore-rejected",
+                    var message when message == $"Sigstore verification threw an exception for {packageSpecifier}" => "sigstore-exception",
+                    var message when message == $"Failed to extract provenance data from verified result for {packageSpecifier}" => "verified-result-extraction",
+                    _ => null
+                };
+                if (observed is not null)
+                {
+                    stage = stage is null || stage == observed ? observed : "ambiguous";
+                }
+            }
+
+            return stage ?? "missing-stage";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "log-unavailable";
         }
     }
 
