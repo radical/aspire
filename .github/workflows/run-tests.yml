@@ -46,9 +46,6 @@ on:
         required: false
         type: boolean
         default: false
-      heartbeatCleanupDiagnostic:
-        type: string
-        default: ''
 
 permissions:
   actions: read
@@ -60,9 +57,10 @@ jobs:
     if: >-
       ${{ github.repository == 'microsoft/aspire' ||
           (github.repository == 'radical/aspire' &&
-           github.ref == 'refs/heads/ankj/windows-post-test-process-init' &&
-           inputs.os == 'windows-latest' &&
-           (inputs.heartbeatCleanupDiagnostic == 'existing' || inputs.heartbeatCleanupDiagnostic == 'tree')) }}
+           github.ref == 'refs/heads/ankj/windows-post-test-browser-repro' &&
+           github.event_name == 'workflow_dispatch' &&
+           github.workflow == 'Reproduce Flaky Tests' &&
+           inputs.os == 'windows-latest') }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     name: ${{ inputs.testShortName }} (${{ inputs.os }})
@@ -79,6 +77,7 @@ jobs:
       TEST_PROJECT_PATH_OVERRIDE: ${{ inputs.testProjectPath }}
       VERSION_OVERRIDE_ARG: ${{ inputs.versionOverrideArg }}
       EXTRA_TEST_ARGS: ${{ inputs.extraTestArgs }}
+      WINDOWS_BOUNDARY_DIAGNOSTICS: ${{ github.repository == 'radical/aspire' && github.ref == 'refs/heads/ankj/windows-post-test-browser-repro' && 'true' || 'false' }}
     steps:
       - name: Validate arguments
         shell: pwsh
@@ -698,7 +697,6 @@ jobs:
         id: run-tests-windows
         shell: pwsh
         env:
-          HEARTBEAT_CLEANUP_DIAGNOSTIC: ${{ github.repository == 'radical/aspire' && inputs.heartbeatCleanupDiagnostic || '' }}
           ASPIRE__TEST__DCPLOGBASEPATH: ${{ github.workspace }}/testresults/dcp
           PLAYWRIGHT_INSTALLED: ${{ fromJson(inputs.properties).enablePlaywrightInstall != true && 'false' || 'true' }}
           TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: 'netaspireci.azurecr.io'
@@ -720,6 +718,42 @@ jobs:
           $extraArgsJson = python .github/workflows/parse-command-line.py EXTRA_TEST_ARGS
           if ($LASTEXITCODE -ne 0) { throw 'Invalid extraTestArgs.' }
           $extraArgs = @($extraArgsJson | ConvertFrom-Json)
+
+          function Write-BoundarySample([string]$Phase) {
+            $timer = [System.Diagnostics.Stopwatch]::StartNew()
+            $all = @()
+            try {
+              $all = @(Get-Process -ErrorAction Stop)
+              $current = $all | Where-Object Id -eq $PID | Select-Object -First 1
+              $session = $current.get_SessionId()
+              $unreadable = 0
+              $rows = foreach ($process in $all) {
+                try {
+                  # Method calls surface inaccessible or exited processes; property access can return null.
+                  if ($process.get_SessionId() -eq $session) {
+                    [pscustomobject]@{ Name = $process.get_ProcessName(); Handles = $process.get_HandleCount() }
+                  }
+                } catch {
+                  $unreadable++
+                }
+              }
+              $rows = @($rows | Where-Object { $null -ne $_ })
+              $total = ($rows | Measure-Object -Property Handles -Sum).Sum
+              Write-Host "Windows boundary ${Phase}: session=$session machineProcesses=$($all.Count) sampledSessionProcesses=$($rows.Count) unreadable=$unreadable sampledSessionHandles=$total"
+              $rows | Group-Object Name | Where-Object Name -Match '^(Aspire[.]Hosting[.]Browsers[.]Tests|dotnet|dcp|node|Heartbeat|testhost|chrome|msedge|chromium|conhost|pwsh|MSBuild|VBCSCompiler)$' | Sort-Object Name | ForEach-Object {
+                $handles = ($_.Group | Measure-Object -Property Handles -Sum).Sum
+                Write-Host "Windows boundary ${Phase}: $($_.Name) count=$($_.Count) handles=$handles"
+              }
+              Write-Host "Windows boundary ${Phase}: elapsedMs=$($timer.ElapsedMilliseconds)"
+            } catch {
+              Write-Warning "Windows boundary ${Phase}: process census unavailable ($($_.Exception.GetType().Name))."
+            } finally {
+              $all | ForEach-Object { $_.Dispose() }
+            }
+          }
+
+          $captureBoundary = $env:WINDOWS_BOUNDARY_DIAGNOSTICS -eq 'true'
+          if ($captureBoundary) { Write-BoundarySample 'before-tests' }
 
           # Start heartbeat monitor in background (output goes to console directly)
           # Use 60s interval on Windows to reduce overhead on constrained 2-core runners
@@ -751,86 +785,18 @@ jobs:
             $testExitCode = $LASTEXITCODE
           }
           finally {
-            $diagnostic = $env:HEARTBEAT_CLEANUP_DIAGNOSTIC
-            $children = @()
-            $cleanupError = $false
-            if ($diagnostic) {
-              # Emit the process evidence in the existing shell; later shell startup and artifact upload can both fail.
-              try {
-                $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-                $tree = @($processes | Where-Object { $_.ProcessId -eq $heartbeatProcess.Id })
-                for ($i = 0; $i -lt $tree.Count; $i++) {
-                  $parent = $tree[$i]
-                  $tree += @($processes | Where-Object {
-                    $_.ParentProcessId -eq $parent.ProcessId -and $_.CreationDate -ge $parent.CreationDate
-                  })
-                }
-                $children = @($tree | Select-Object -Skip 1)
-                Write-Host "Heartbeat cleanup ${diagnostic}: root $($heartbeatProcess.Id); descendants before stop: $($children | ForEach-Object { "$($_.Name):$($_.ProcessId)" })"
-              } catch {
-                Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: cannot read the initial process tree: $_"
-              }
-            }
-
+            # Stop heartbeat monitor
             if ($heartbeatProcess -and !$heartbeatProcess.HasExited) {
-              if ($diagnostic -eq 'tree') {
-                try {
-                  $heartbeatProcess.Kill($true)
-                } catch {
-                  $cleanupError = $true
-                  Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: process-tree stop failed: $_"
-                }
-              } else {
-                $heartbeatProcess | Stop-Process -Force -ErrorAction SilentlyContinue
-              }
-            }
-
-            if ($diagnostic -and !$cleanupError) {
-              if ($children.Count -eq 0) {
-                Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: no descendants observed before stop."
-              } else {
-                try {
-                  if ($heartbeatProcess.WaitForExit(5000)) {
-                    $timer = [System.Diagnostics.Stopwatch]::StartNew()
-                    $remaining = foreach ($child in $children) {
-                      try {
-                        $process = [System.Diagnostics.Process]::GetProcessById($child.ProcessId)
-                      } catch [System.ArgumentException] {
-                        continue
-                      }
-
-                      try {
-                        # Windows reports the same start time to CIM at microsecond precision.
-                        $startTicks = $process.StartTime.ToUniversalTime().Ticks
-                        if ($startTicks - ($startTicks % 10) -ne $child.CreationDate.ToUniversalTime().Ticks) {
-                          continue
-                        }
-                        $waitMs = if ($diagnostic -eq 'tree') { [Math]::Max(0, 5000 - [int]$timer.ElapsedMilliseconds) } else { 0 }
-                        if (!$process.WaitForExit($waitMs)) {
-                          $child
-                        }
-                      } catch [System.InvalidOperationException] {
-                        if (!$process.HasExited) {
-                          throw
-                        }
-                      } finally {
-                        $process.Dispose()
-                      }
-                    }
-                    Write-Host "Heartbeat cleanup ${diagnostic}: root exited; surviving original descendants: $($remaining | ForEach-Object { "$($_.Name):$($_.ProcessId)" })"
-                  } else {
-                    Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: root did not exit within five seconds."
-                  }
-                } catch {
-                  Write-Warning "Heartbeat cleanup ${diagnostic} inconclusive: cannot confirm process exit: $_"
-                }
-              }
+              $heartbeatProcess | Stop-Process -Force -ErrorAction SilentlyContinue
             }
           }
 
           # Persist the MTP exit code so the "Verify test results exist" gate can classify the outcome
           # (test outcome vs. infrastructure failure) even though we exit 0 below when failures are ignored.
           Set-Content -Path "${{ github.workspace }}/test-exit-code.txt" -Value $testExitCode
+
+          # This must run in the test shell: even artifact upload can fail after the next launch.
+          if ($captureBoundary) { Write-BoundarySample 'after-tests' }
 
           # When ignoreTestFailures is true a known test outcome must not fail the job
           # here. The Linux/macOS step neutralizes the exit code inline; this pwsh step captures
@@ -874,6 +840,7 @@ jobs:
 
       - name: Check for hang dump files
         if: always()
+        id: check-hang-dump
         shell: pwsh
         run: |
           $testResultsDir = "${{ github.workspace }}/testresults"
@@ -899,6 +866,28 @@ jobs:
             }
           } else {
             Write-Host "✓ No hang dump files detected"
+          }
+
+      - name: Read Windows boundary event metadata
+        if: ${{ always() && env.WINDOWS_BOUNDARY_DIAGNOSTICS == 'true' && steps.check-hang-dump.outcome == 'failure' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # Best effort: if a new shell also cannot start here, the same-shell census is still in the job log.
+          $since = (Get-Date).AddMinutes(-2)
+          foreach ($filter in @(
+            @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $since }
+            @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $since }
+            @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Resource-Exhaustion-Detector'; Id = 2004; StartTime = $since }
+          )) {
+            try {
+              Get-WinEvent -FilterHashtable $filter -MaxEvents 10 -ErrorAction Stop | ForEach-Object {
+                $matchesPwsh = $_.ToXml() -match '(?i)\bpwsh\.exe\b'
+                Write-Host "Windows boundary event: time=$($_.TimeCreated.ToUniversalTime().ToString('o')) log=$($filter.LogName) eventId=$($_.Id) mentionsPwsh=$matchesPwsh"
+              }
+            } catch {
+              Write-Host "Windows boundary event query: log=$($filter.LogName) eventId=$($filter.Id) result=$($_.FullyQualifiedErrorId.Split(',')[0])"
+            }
           }
 
       - name: Dump docker info

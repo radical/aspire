@@ -20,7 +20,7 @@ on:
 env:
   # Test project shortname (maps to tests/Aspire.{name}.Tests/ or tests/{name}.Tests/)
   # Examples: Hosting, Core, Dashboard, Components.Common, Cli.EndToEnd
-  TEST_PROJECT: "Hosting"
+  TEST_PROJECT: "Hosting.Browsers"
 
   # Test filter arguments passed to dotnet test (after the -- separator).
   # Use quotes around wildcard patterns to prevent shell glob expansion.
@@ -28,43 +28,52 @@ env:
   #   --filter-method "*.TestMethodName"
   #   --filter-class "*.TestClassName"
   #   --filter-method "*.Test1" --filter-method "*.Test2"
-  TEST_FILTER: '--filter-method "*.YourTestMethodName"'
+  TEST_FILTER: '--filter-not-trait "quarantined=true" --filter-not-trait "outerloop=true"'
 
   # Target operating systems (comma-separated)
   # Options: ubuntu-latest, windows-latest, macos-latest
-  TARGET_OSES: "ubuntu-latest,windows-latest"
+  TARGET_OSES: "windows-latest"
 
   # Number of parallel runners per OS
   # Total jobs = RUNNERS_PER_OS × number of OSes (must be ≤ 256)
-  RUNNERS_PER_OS: "3"
+  RUNNERS_PER_OS: "96"
 
   # Number of test iterations each runner executes
-  ITERATIONS_PER_RUNNER: "3"
+  ITERATIONS_PER_RUNNER: "1"
 
 jobs:
 
   setup:
     name: Generate matrix
-    if: ${{ github.repository == 'microsoft/aspire' }}
+    if: ${{ github.repository == 'radical/aspire' && github.ref == 'refs/heads/ankj/windows-post-test-browser-repro' }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
+      test_filter: ${{ env.TEST_FILTER }}
       is_cli_e2e: ${{ steps.detect_cli_e2e.outputs.is_cli_e2e }}
     steps:
       - name: Validate configuration
         shell: bash
+        env:
+          REPRO_FILTER: ${{ env.TEST_FILTER }}
         run: |
           ERRORS=0
 
           # Validate RUNNERS_PER_OS is a positive integer
-          if ! [[ "${{ env.RUNNERS_PER_OS }}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::RUNNERS_PER_OS must be a positive integer, got '${{ env.RUNNERS_PER_OS }}'"
+          if ! [[ "${{ env.RUNNERS_PER_OS }}" =~ ^[1-9][0-9]{0,2}$ ]] || (( ${{ env.RUNNERS_PER_OS }} > 250 )); then
+            echo "::error::RUNNERS_PER_OS must be between 1 and 250."
             ERRORS=1
           fi
 
           # Validate ITERATIONS_PER_RUNNER is a positive integer
           if ! [[ "${{ env.ITERATIONS_PER_RUNNER }}" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::ITERATIONS_PER_RUNNER must be a positive integer, got '${{ env.ITERATIONS_PER_RUNNER }}'"
+            ERRORS=1
+          fi
+
+          # This fork-only path invokes the production job once per matrix entry.
+          if [[ "${{ env.TARGET_OSES }}" != windows-latest || "${{ env.ITERATIONS_PER_RUNNER }}" != 1 ]]; then
+            echo "::error::Use one iteration on Windows runners only."
             ERRORS=1
           fi
 
@@ -84,7 +93,7 @@ jobs:
           fi
 
           # Validate TEST_FILTER is not the placeholder
-          if [[ "${{ env.TEST_FILTER }}" == *"YourTestMethodName"* ]]; then
+          if [[ "$REPRO_FILTER" == *"YourTestMethodName"* ]]; then
             echo "::error::TEST_FILTER still contains the placeholder 'YourTestMethodName'. Configure it with the actual test to reproduce."
             ERRORS=1
           fi
@@ -120,10 +129,29 @@ jobs:
           MATRIX="{\"include\":[${ENTRIES}]}"
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
-          TOTAL=$(echo "$ENTRIES" | tr ',' '\n' | wc -l)
+          TOTAL=$(jq '.include | length' <<< "$MATRIX")
           echo "Generated matrix: $TOTAL runners across ${#OSES[@]} OS(es)"
           echo "Each runner will execute ${{ env.ITERATIONS_PER_RUNNER }} iterations"
           echo "Total test executions: $(( TOTAL * ${{ env.ITERATIONS_PER_RUNNER }} ))"
+
+  reproduce_windows_boundary:
+    # The standalone loop ends inside its test shell. Use the real CI job so
+    # Check for hang dump files still starts in its own shell after teardown.
+    name: "Windows post-test #${{ matrix.index }}"
+    needs: setup
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/run-tests.yml
+    with:
+      os: ${{ matrix.os }}
+      testShortName: Hosting.Browsers-${{ matrix.index }}
+      testProjectPath: tests/Aspire.Hosting.Browsers.Tests/Aspire.Hosting.Browsers.Tests.csproj
+      extraTestArgs: ${{ needs.setup.outputs.test_filter }}
 
   build_cli_e2e_image:
     name: Build CLI E2E Docker image
