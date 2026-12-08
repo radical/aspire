@@ -50,7 +50,39 @@ public sealed class AnalyzeCiFailureWorkflowAdapterTests
     [InlineData("outerloop_tests / Cli / Cli (macos-latest)", false)]
     [InlineData("Report failures", false)]
     public void OuterloopAdapterRecognizesOnlyAggregationJobs(string name, bool expected)
-        => Assert.Equal(expected, new AspireOuterloopWorkflowConventions().IsAggregationJob(new JsonObject { ["name"] = name }));
+        => Assert.Equal(expected, new AspireOuterloopWorkflowConventions().IsAggregationJob(new JsonObject
+        {
+            ["name"] = name,
+            ["conclusion"] = "failure",
+            ["steps"] = new JsonArray(new JsonObject { ["name"] = "Fail if any dependency failed", ["conclusion"] = "failure" }),
+        }));
+
+    [Theory]
+    [InlineData("tests-outerloop.yml", "", null)]
+    [InlineData("tests-outerloop.yml", "Generate test results summary", "cancelled")]
+    [InlineData("tests-outerloop.yml", "Generate test results summary", "timed_out")]
+    [InlineData("tests-outerloop.yml", "Fail if any dependency failed", "cancelled")]
+    [InlineData("tests-outerloop.yml", "Fail if any dependency failed", "timed_out")]
+    [InlineData("tests-quarantine.yml", "", null)]
+    [InlineData("tests-quarantine.yml", "Generate test results summary", "cancelled")]
+    [InlineData("tests-quarantine.yml", "Generate test results summary", "timed_out")]
+    [InlineData("tests-quarantine.yml", "Fail if any dependency failed", "cancelled")]
+    [InlineData("tests-quarantine.yml", "Fail if any dependency failed", "timed_out")]
+    public void ScheduledAggregatorsRetainInterruptedOrMissingStepEvidence(string workflow, string step, string? conclusion)
+    {
+        var job = new JsonObject
+        {
+            ["name"] = "Final Results",
+            ["conclusion"] = conclusion ?? "failure",
+            ["steps"] = conclusion is null ? null : new JsonArray(new JsonObject
+            {
+                ["name"] = step,
+                ["conclusion"] = conclusion,
+            }),
+        };
+
+        Assert.False(AspireScheduledWorkflowConventions.ForPath(".github/workflows/" + workflow)!.IsAggregationJob(job));
+    }
 
     [Theory]
     [InlineData("Tests / No-package tests / Infrastructure (ubuntu-latest)", false, "logs-Infrastructure-ubuntu-latest", "Trx", "Required")]

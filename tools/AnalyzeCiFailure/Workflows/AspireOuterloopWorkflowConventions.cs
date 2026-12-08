@@ -15,7 +15,8 @@ internal sealed partial class AspireOuterloopWorkflowConventions : IGitHubWorkfl
     public string WorkflowPath => Path;
 
     public bool IsAggregationJob(JsonObject job)
-        => Text(job["name"]) is "Final Results" or "outerloop_tests / Final Results";
+        => Text(job["name"]) is "Final Results" or "outerloop_tests / Final Results" &&
+            AspireCiWorkflowConventions.HasOnlyDependencyFailures(job);
 
     public IReadOnlyList<TestArtifactExpectation> DescribeTestArtifacts(JsonObject job, int runAttempt)
     {

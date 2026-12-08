@@ -15,6 +15,72 @@ namespace Infrastructure.Tests;
 public sealed partial class AnalyzeCiFailureWorkflowTests
 {
     [Theory]
+    [InlineData("outerloop", "Run actions/download-artifact", false)]
+    [InlineData("outerloop", "Generate test results summary", false)]
+    [InlineData("outerloop", "Check summary generation failed", false)]
+    [InlineData("outerloop", "Fail if any dependency failed", true)]
+    [InlineData("outerloop", "Run actions/download-artifact", true)]
+    [InlineData("outerloop", "Post actions/checkout", true)]
+    [InlineData("scheduled-quarantine", "Run actions/download-artifact", false)]
+    [InlineData("scheduled-quarantine", "Generate test results summary", false)]
+    [InlineData("scheduled-quarantine", "Check summary generation failed", false)]
+    [InlineData("scheduled-quarantine", "Fail if any dependency failed", true)]
+    [InlineData("scheduled-quarantine", "Run actions/download-artifact", true)]
+    [InlineData("scheduled-quarantine", "Post actions/checkout", true)]
+    [RequiresTools(["bash", "git"])]
+    public async Task ScheduledAggregatorsReportOwnFailuresWithoutDuplicatingDependencyFailures(
+        string scenario, string failedStep, bool producerFailed)
+    {
+        var prefix = scenario == "outerloop" ? "outerloop_tests" : "quarantine_tests";
+        // GitHub returns paginated jobs with each executed step's conclusion.
+        // The dependency gate can also fail after an independent download/summary failure.
+        var jobs = JsonNode.Parse($$"""
+            [{"jobs":[{"id":77,"name":"{{prefix}} / Infrastructure / Infrastructure (ubuntu-latest)",
+              "conclusion":"{{(producerFailed ? "failure" : "success")}}",
+              "check_run_url":"https://api.github.com/repos/microsoft/aspire/check-runs/88",
+              "steps":[{"name":"Run tests","conclusion":"{{(producerFailed ? "failure" : "success")}}"}]}]},
+             {"jobs":[{"id":79,"name":"{{prefix}} / Final Results","conclusion":"failure","steps":[]}]}]
+            """)!.AsArray();
+        var steps = jobs[1]!["jobs"]![0]!["steps"]!.AsArray();
+        if (failedStep == "Post actions/checkout")
+        {
+            steps.Add(new JsonObject { ["name"] = "Fail if any dependency failed", ["conclusion"] = "failure" });
+        }
+        steps.Add(new JsonObject { ["name"] = failedStep, ["conclusion"] = "failure" });
+        if (producerFailed && failedStep is not "Fail if any dependency failed" and not "Post actions/checkout")
+        {
+            steps.Add(new JsonObject { ["name"] = "Fail if any dependency failed", ["conclusion"] = "failure" });
+        }
+
+        var result = await RunCollectionAsync(scenario, useWorkflowAdapter: true, jobs: jobs);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        var outputs = await File.ReadAllLinesAsync(Path.Combine(_workspace.Path, "workflow-output"));
+        Assert.Contains("has_work=true", outputs);
+        Assert.Contains("analysis_ready=true", outputs);
+        var bundle = AnalyzeCiFailure.TransientJson.Read<AnalyzeCiFailure.EvidenceBundle>(
+            await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json")));
+        var ownFailure = failedStep != "Fail if any dependency failed";
+        long[] expectedJobs = (producerFailed, ownFailure) switch
+        {
+            (true, true) => [77, 79],
+            (true, false) => [77],
+            _ => [79],
+        };
+        Assert.Equal(expectedJobs, bundle.Jobs.Select(job => job.Id));
+        Assert.Equal(producerFailed && scenario == "outerloop" ? 1 : 0, bundle.TestEvidence.Failures.Length);
+        Assert.Equal(producerFailed && scenario == "outerloop"
+            ? AnalyzeCiFailure.EvidenceState.Complete : AnalyzeCiFailure.EvidenceState.NotApplicable, bundle.TestEvidence.State);
+        var calls = await File.ReadAllLinesAsync(Path.Combine(_workspace.Path, "gh-calls.log"));
+        Assert.Equal(producerFailed && scenario == "outerloop" ? ["api repos/microsoft/aspire/actions/artifacts/10/zip"] : [],
+            calls.Where(call => call.Contains("/zip", StringComparison.Ordinal)));
+        if (ownFailure)
+        {
+            Assert.Contains("Other test failure", await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "diagnostics/job-79.log")));
+        }
+    }
+
+    [Theory]
     [InlineData("scheduled-smoke", "tests-daily-smoke.yml", "complete", 4)]
     [InlineData("scheduled-deployment", "deployment-tests.yml", "complete", 1)]
     [InlineData("scheduled-deployment-setup", "deployment-tests.yml", "not-applicable", 0)]
@@ -736,7 +802,8 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
         IReadOnlyDictionary<string, string>? environment = null,
         string runId = "123",
         string? runAttempt = "2",
-        bool useWorkflowAdapter = false)
+        bool useWorkflowAdapter = false,
+        JsonArray? jobs = null)
     {
         var responses = Directory.CreateDirectory(Path.Combine(_workspace.Path, "responses")).FullName;
         var outerloop = scenario.StartsWith("outerloop", StringComparison.Ordinal);
@@ -786,7 +853,7 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
             Path.Combine(responses, "jobs.json"),
             $$"""
             [{"jobs":[{"id":77,"name":{{JsonSerializer.Serialize(jobName)}},"conclusion":"failure","check_run_url":"https://api.github.com/repos/microsoft/aspire/check-runs/88","steps":[{"name":"Run tests","conclusion":"failure"}]}]},
-             {"jobs":[{"id":78,"name":{{JsonSerializer.Serialize(outerloop ? "outerloop_tests / Final Results" : "Final Results")}},"conclusion":"failure","steps":[{"name":"Check dependent jobs failed","conclusion":"failure"}]}]}]
+             {"jobs":[{"id":78,"name":{{JsonSerializer.Serialize(outerloop ? "outerloop_tests / Final Results" : "Final Results")}},"conclusion":"failure","steps":[{"name":"Fail if any dependency failed","conclusion":"failure"}]}]}]
             """);
         if (scheduled)
         {
@@ -869,6 +936,10 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
                 }
             }
             await File.WriteAllTextAsync(Path.Combine(responses, "jobs.json"), pages.ToJsonString());
+        }
+        if (jobs is not null)
+        {
+            await File.WriteAllTextAsync(Path.Combine(responses, "jobs.json"), jobs.ToJsonString());
         }
         if (scenario != "missing-step-number")
         {

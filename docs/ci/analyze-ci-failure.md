@@ -150,6 +150,10 @@ TRX producers, using `deployment-test-results-<shortname>` and
 use job/log evidence instead. Quarantine failures use job/log evidence because
 known quarantined test failures are deliberately non-gating; actionlint has no
 structured tests. Best-effort deployment subscription provisioning is excluded.
+Outerloop and quarantine final-result jobs are excluded only when all failed or
+interrupted steps propagate dependency failures. Independent artifact-download,
+summary-generation, or cleanup failures remain actionable job/log evidence,
+including when producer jobs succeeded; non-gating test outcomes stay non-gating.
 
 Evidence policy is separate from the result format:
 

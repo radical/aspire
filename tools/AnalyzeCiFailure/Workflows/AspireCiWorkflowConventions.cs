@@ -28,6 +28,17 @@ internal sealed partial class AspireCiWorkflowConventions : IGitHubWorkflowConve
         return firstFailure is not null && AggregationStepNameRegex().IsMatch(Text(Field(firstFailure, "name")) ?? "");
     }
 
+    internal static bool HasOnlyDependencyFailures(JsonObject job)
+    {
+        var failedSteps = (job["steps"] as JsonArray ?? [])
+            .Where(step => Text(Field(step, "conclusion")) is "failure" or "cancelled" or "timed_out").ToArray();
+
+        // A dependency gate can fail alongside an independent download, summary, or cleanup failure.
+        return Text(job["conclusion"]) == "failure" && failedSteps.Length > 0 &&
+            failedSteps.All(step => Text(Field(step, "conclusion")) == "failure" &&
+                Text(Field(step, "name")) == "Fail if any dependency failed");
+    }
+
     public IReadOnlyList<TestArtifactExpectation> DescribeTestArtifacts(JsonObject job, int runAttempt)
     {
         var name = Text(job["name"]);
