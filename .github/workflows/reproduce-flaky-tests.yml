@@ -24,7 +24,7 @@ env:
 
   # Number of parallel runners per OS
   # Total jobs = RUNNERS_PER_OS × number of OSes (must be ≤ 256)
-  RUNNERS_PER_OS: "5"
+  RUNNERS_PER_OS: "1"
 
   # Number of test iterations each runner executes
   ITERATIONS_PER_RUNNER: "1"
@@ -181,6 +181,8 @@ jobs:
               "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "runner_slot": int(os.environ["MATRIX_INDEX"]),
               "test": os.environ["TEST_METHOD"],
+              "launcher_exit": test_exit,
+              "report_status": "unparseable",
               "named_results": None,
               "outcome": None,
               "version": None,
@@ -191,10 +193,16 @@ jobs:
               "qualified": False,
           }
           try:
+              max_report_bytes = 1024 * 1024
               with trx.open("rb") as stream:
-                  data = stream.read(1024 * 1024 + 1)
-              if 0 < len(data) <= 1024 * 1024:
+                  data = stream.read(max_report_bytes + 1)
+              if not data:
+                  receipt["report_status"] = "empty"
+              elif len(data) > max_report_bytes:
+                  receipt["report_status"] = "oversize"
+              else:
                   report = ET.fromstring(data)
+                  receipt["report_status"] = "parsed"
                   results = report.findall("./{*}Results/{*}UnitTestResult")
                   named = [r for r in results if r.get("testName") == receipt["test"]]
                   receipt["named_results"] = len(named)
@@ -225,8 +233,10 @@ jobs:
                           (receipt["outcome"] == "Passed" and test_exit == 0 and verified and not reproduced) or
                           (receipt["outcome"] == "Failed" and test_exit == 2 and not (verified and reproduced))
                       )
+          except FileNotFoundError:
+              receipt["report_status"] = "missing"
           except (OSError, ET.ParseError, LookupError, ValueError):
-              pass  # No usable report: retain a non-trial receipt without raw errors.
+              pass  # Keep the fixed status without exposing read or parse errors.
 
           evidence = json.dumps(receipt)
           Path("provenance-receipt.json").write_text(evidence + "\n", encoding="utf-8")
