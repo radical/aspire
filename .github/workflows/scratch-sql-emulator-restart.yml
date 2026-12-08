@@ -1,6 +1,10 @@
 name: Scratch Azure SQL emulator restart diagnosis
 
 # Investigation only. Do not merge this workflow into the upstream repository.
+# One original-commit Hosting.Azure suite, with only the validated SQL instrumentation
+# overlaid. Discovery and TRX coverage gates prevent an isolated/empty run qualifying.
+# Only allowlisted projections leave the runner; build, suite console, TRX and DCP
+# files stay private. Unrelated failures fail the job without erasing SQL evidence.
 on:
   workflow_call:
     inputs:
@@ -34,12 +38,15 @@ jobs:
         github.run_attempt == '1'
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       TEST_PROJECT: ${{ github.workspace }}/tests/Aspire.Hosting.Azure.Tests/Aspire.Hosting.Azure.Tests.csproj
       TEST_NAME: Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
       DOTNET_ROOT: ${{ github.workspace }}/.dotnet
       NUGET_PACKAGES: ${{ github.workspace }}/.packages
+      MSBUILDTERMINALLOGGER: "false"
+      PLAYWRIGHT_INSTALLED: "false"
+      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: netaspireci.azurecr.io
       RUNNER_INDEX: ${{ inputs.runner-index }}
     steps:
       - name: Validate exact SQL reproduction configuration
@@ -53,9 +60,9 @@ jobs:
         run: |
           if [[ "$CALLER_WORKFLOW_REF" != 'radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/sql-emulator-restart-diagnosis' ||
                 "$CALLER_OS" != ubuntu-latest || "$CALLER_PROJECT" != Hosting.Azure ||
-                "$CALLER_FILTER" != "--filter-method $TEST_NAME" || "$CALLER_ITERATIONS" != 1 ||
-                ! "$RUNNER_INDEX" =~ ^([1-9][0-9]?|100)$ ]]; then
-            echo '::error::SQL diagnosis requires the exact workflow, runner, test selector, and single iteration.'
+                "$CALLER_FILTER" != '--filter-not-trait quarantined=true --filter-not-trait outerloop=true' ||
+                "$CALLER_ITERATIONS" != 1 || "$RUNNER_INDEX" != 1 ]]; then
+            echo '::error::SQL diagnosis requires the exact workflow, runner, ordinary suite filters, and single iteration.'
             exit 1
           fi
 
@@ -63,12 +70,44 @@ jobs:
         shell: bash
         run: |
           EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
-          mkdir -p "$EVIDENCE"
-          printf 'runner_index=%s\nclassification=infrastructure-failure\n' "$RUNNER_INDEX" > "$EVIDENCE/runner-result.txt"
+          mkdir -p "$EVIDENCE" "$RUNNER_TEMP/sql-restart/work"
+          printf 'runner_index=%s\nclassification=infrastructure-failure\nsuite_status=not-run\n' "$RUNNER_INDEX" > "$EVIDENCE/runner-result.txt"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Preserve only validated SQL instrumentation
+        shell: bash
+        run: |
+          source=tests/Aspire.Hosting.Azure.Tests/AzureSqlExtensionsTests.cs
+          # Git blob identities pin the reviewed bytes, not just the file's location.
+          test "$(git --no-pager hash-object "$source")" = 891c5b62613257a5319ff0cde34ab6808f0cee93
+          cp "$source" "$RUNNER_TEMP/sql-restart/work/AzureSqlExtensionsTests.cs"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: radical/aspire
+          ref: 288558ef5843661e2f58c6033bc9a8a756622c32
+          persist-credentials: false
+
+      - name: Overlay instrumentation onto the original incident source
+        shell: bash
+        run: |
+          source=tests/Aspire.Hosting.Azure.Tests/AzureSqlExtensionsTests.cs
+          test "$(git --no-pager rev-parse HEAD)" = 288558ef5843661e2f58c6033bc9a8a756622c32
+          test "$(git --no-pager hash-object "$source")" = 765576b61e4c0e6c22e5071d513150230a936c7c
+          cp "$RUNNER_TEMP/sql-restart/work/AzureSqlExtensionsTests.cs" "$source"
+          test "$(git --no-pager hash-object "$source")" = 891c5b62613257a5319ff0cde34ab6808f0cee93
+          test "$(git --no-pager diff --name-only)" = "$source"
+          cat > "$RUNNER_TEMP/sql-restart/evidence/source.txt" <<'EOF'
+          original_commit=288558ef5843661e2f58c6033bc9a8a756622c32
+          overlay_path=tests/Aspire.Hosting.Azure.Tests/AzureSqlExtensionsTests.cs
+          original_blob=765576b61e4c0e6c22e5071d513150230a936c7c
+          overlay_blob=891c5b62613257a5319ff0cde34ab6808f0cee93
+          overlay_source_commit=c841a8b340c92ef69f9b6b6f260b0a3ad8625558
+          EOF
 
       - name: Verify native Docker and build the selected test project
         timeout-minutes: 20
@@ -84,14 +123,21 @@ jobs:
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
-          ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false
+          # Build logs can contain credentials. Do not print or upload them, including on failure.
+          build_status=0
+          ./build.sh -restore -ci -build -projects "$TEST_PROJECT" /p:InstallBrowsersForPlaywright=false \
+            > "$RUNNER_TEMP/sql-restart/work/build.log" 2>&1 || build_status=$?
+          printf 'exit=%s\n' "$build_status" > "$RUNNER_TEMP/sql-restart/evidence/build-result.txt"
+          if [[ "$build_status" != 0 ]]; then
+            echo '::error::Original-source build failed; raw build output is withheld from diagnostic artifacts.'
+            exit 1
+          fi
           printf '%s\n' "$DOTNET_ROOT" >> "$GITHUB_PATH"
           cert_status=0
           ./dotnet.sh dev-certs https --trust || cert_status=$?
           if [[ $cert_status != 0 && $cert_status != 4 ]]; then exit "$cert_status"; fi
 
-      - name: Require exactly one discovered test before the canary
-        if: inputs.runner-index == 1
+      - name: Require the ordinary suite and exactly one SQL case before execution
         timeout-minutes: 3
         shell: bash
         env:
@@ -99,29 +145,34 @@ jobs:
         run: |
           # Invoke the test host directly to get the MTP JSON protocol, not wrapper output.
           test_dll="$GITHUB_WORKSPACE/artifacts/bin/Aspire.Hosting.Azure.Tests/Debug/net10.0/Aspire.Hosting.Azure.Tests.dll"
-          discovery=$(./dotnet.sh "$test_dll" --list-tests json --filter-method "$TEST_NAME" \
-            --filter-not-trait quarantined=true --filter-not-trait outerloop=true) || {
+          discovery=$(./dotnet.sh "$test_dll" --list-tests json \
+            --filter-not-trait quarantined=true --filter-not-trait outerloop=true \
+            2> "$RUNNER_TEMP/sql-restart/work/discovery.stderr") || {
             echo "::error::Exact SQL test discovery command failed (exit $?). No tests will run."
             exit 1
           }
           if ! jq -es --arg exact "$TEST_NAME" '
             length == 1 and (.[0] | .schemaVersion == 1 and
-              (.tests | type == "array" and length == 1 and .[0].displayName == $exact))
+              (.tests | type == "array" and length > 2000 and
+                ([.[] | select(.displayName == $exact)] | length == 1)))
           ' <<< "$discovery" > /dev/null; then
-            echo '::error::Expected exactly one discovered SQL test with the configured FQN; no tests will run.'
+            echo '::error::Expected over 2000 ordinary-suite cases and exactly one SQL case; no tests will run.'
             exit 1
           fi
-          printf 'Discovered exactly one test: `%s`.\n' "$TEST_NAME" >> "$GITHUB_STEP_SUMMARY"
+          jq --arg exact "$TEST_NAME" '{selected: (.tests | length),
+            exactTarget: ([.tests[] | select(.displayName == $exact)] | length)}' \
+            <<< "$discovery" > "$RUNNER_TEMP/sql-restart/evidence/discovery-counts.json"
+          printf 'Ordinary Hosting.Azure suite discovery qualified (>2000 cases, one exact SQL case).\n' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Capture exact Aspire restart attempt and Docker lifecycles
-        timeout-minutes: 16
+      - name: Capture one full Hosting.Azure suite and labeled SQL lifecycles
+        timeout-minutes: 24
         shell: bash
         env:
           EVIDENCE: ${{ runner.temp }}/sql-restart/evidence
           WORK: ${{ runner.temp }}/sql-restart/work
         run: |
           python3 - <<'PY'
-          from collections import deque
+          from collections import Counter, deque
           import datetime as dt
           from itertools import islice
           import json
@@ -156,6 +207,8 @@ jobs:
           log_timestamp = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z ")
           shutdown = b"RecoveryUnit::Shutdown. IsOnline: 0"
           lsa_failure = b"Failed to flush deferred LSA registry changes; status=0xc0000001"
+          lsa_launch_failure = "Failed to launch LSA; status=0xc0000001"
+          sql_ready = "SQL Server is now ready for client connections"
           write_marker = "First container inserted sentinel: survives-recreation"
           read_marker = "Replacement container read sentinel: survives-recreation"
           ansi = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])")
@@ -297,15 +350,17 @@ jobs:
               with (raw / "test.stdout").open("wb") as output, (raw / "test.stderr").open("wb") as error:
                   test = sp.Popen(
                       ["./dotnet.sh", "test", "--project", os.environ["TEST_PROJECT"],
+                       "/p:ContinuousIntegrationBuild=true",
                        "--no-restore", "--no-build", "--no-launch-profile", "--",
-                       "--filter-method", test_name,
-                       "--filter-not-trait", "quarantined=true", "--filter-not-trait", "outerloop=true",
-                       "--timeout", "12m", "--report-trx", "--report-trx-filename", "sql-restart.trx",
-                       "--results-directory", str(raw)],
+                       "--ignore-exit-code", "8", "--crashdump", "--hangdump", "--hangdump-type", "none",
+                       "--hangdump-timeout", "10m", "--timeout", "20m",
+                       "--report-trx", "--report-trx-filename", "sql-restart.trx",
+                       "--results-directory", str(raw),
+                       "--filter-not-trait", "quarantined=true", "--filter-not-trait", "outerloop=true"],
                       env=env, start_new_session=True, stdout=output, stderr=error,
                   )
               try:
-                  return test.wait(timeout=13 * 60)
+                  return test.wait(timeout=21 * 60)
               except sp.TimeoutExpired:
                   # Backstop for a hung MTP client; do not issue a Docker lifecycle command.
                   try:
@@ -372,9 +427,9 @@ jobs:
                                   timestamp = int(whole.timestamp()) * 10**9 + int((match[2] or b"").ljust(9, b"0"))
                                   yield timestamp, text[:1000]
 
-          def save_sql_logs(raw, out, role, container, term, end, notes, gaps, complete):
+          def save_sql_logs(raw, out, role, container, start, term, end, notes, gaps, complete):
               logs = deque(maxlen=300)
-              observed, minicp, lsa = (deque(maxlen=20) for _ in range(3))
+              observed, minicp, lsa, launch, ready = (deque(maxlen=20) for _ in range(5))
               count = 0
               try:
                   for stamp, text in docker_log_lines(raw, container):
@@ -386,8 +441,13 @@ jobs:
                       elif role == "replacement":
                           if "minicp" in text.lower():
                               minicp.append((stamp, text))
-                          if lsa_failure.decode() in text and (end is None or stamp <= end):
-                              lsa.append((stamp, text))
+                          if sql_ready in text:
+                              ready.append((stamp, text))
+                          if start is not None and end is not None and start <= stamp < end:
+                              if lsa_failure.decode() in text:
+                                  lsa.append((stamp, text))
+                              if lsa_launch_failure in text:
+                                  launch.append((stamp, text))
               except (OSError, ValueError):
                   gaps.append(f"{role}-log-read")
               if not logs:
@@ -401,9 +461,12 @@ jobs:
               else:
                   notes.append(f"replacement_minicp_lines={len(minicp)}")
                   notes.append(f"replacement_exact_lsa_failure_lines={len(lsa)}")
+                  notes.append(f"replacement_exact_lsa_launch_failure_lines={len(launch)}")
+                  notes.append(f"replacement_sql_ready_lines={len(ready)}")
                   put(out, "replacement-minicp.log", "".join(text + "\n" for _, text in sorted(minicp)))
-                  put(out, "replacement-lsa.log", "".join(text + "\n" for _, text in sorted(lsa)))
-              return len(lsa)
+                  put(out, "replacement-lsa.log", "".join(text + "\n" for _, text in sorted([*lsa, *launch])))
+              return bool(lsa and launch and min(stamp for stamp, _ in lsa) <= min(stamp for stamp, _ in launch)
+                          and not ready)
 
           def save_container(raw, out, role, container, events, statuses, notes, gaps):
               lifecycle = [e for e in events if e["id"] == container]
@@ -426,12 +489,24 @@ jobs:
                   gaps.append(f"{role}-image-or-mount-not-verified")
 
               term = first_stop_term(lifecycle)
+              start = event_time(lifecycle, "start")
               end = event_time(lifecycle, "die")
+              # Report observed signals and die status independently: 137 alone does not
+              # identify the sender, or prove that engine teardown caused a later failure.
+              signals = [e.get("signal", "unknown") for e in lifecycle if e["action"] == "kill"]
+              exit_code = next((e.get("exitCode", "unknown") for e in lifecycle if e["action"] == "die"), "unknown")
+              notes.extend([f"{role}_observed_signals={json.dumps(signals)}", f"{role}_die_exit_code={exit_code}"])
               if role == "first":
                   notes.append(f"first_sigterm_observed={term is not None}")
-              lsa_lines = save_sql_logs(raw, out, role, container, term, end, notes, gaps,
-                                        statuses.get((container, "logs")) == "0")
-              return mount, lsa_lines
+              lsa_signature = save_sql_logs(raw, out, role, container, start, term, end, notes, gaps,
+                                           statuses.get((container, "logs")) == "0")
+              killed_before_die = end is None or any(e["action"] in {"kill", "oom"} and e["timeNano"] <= end
+                                                     for e in lifecycle)
+              self_exit_signature = lsa_signature and exit_code == "1" and not killed_before_die
+              if role == "replacement":
+                  notes.append(f"replacement_kill_or_oom_before_die={killed_before_die}")
+                  notes.append(f"replacement_lsa_self_exit_signature={self_exit_signature}")
+              return mount, self_exit_signature
 
           def event_time(lifecycle, action):
               return next((e["timeNano"] for e in lifecycle if e["action"] == action), None)
@@ -464,26 +539,53 @@ jobs:
           def save_trx(raw, out, notes, gaps):
               path = raw / "sql-restart.trx"
               try:
-                  if path.stat().st_size > 8 * 1024 * 1024:
+                  # The original 2452-row TRX was 9,081,485 bytes. Bound parsing at
+                  # 32 MiB to accommodate ordinary suite diagnostics without raw upload.
+                  if path.stat().st_size > 32 * 1024 * 1024:
                       gaps.append("trx-over-size-limit")
                       return None
-                  rows = ET.parse(path).findall("./{*}Results/{*}UnitTestResult")
+                  document = ET.parse(path)
+                  rows = document.findall("./{*}Results/{*}UnitTestResult")
               except FileNotFoundError:
                   gaps.append("trx-missing")
                   return None
               except (OSError, LookupError, ET.ParseError):
                   gaps.append("trx-malformed-or-unreadable")
                   return None
-              if list(raw.glob("*.trx")) != [path] or len(rows) != 1 or rows[0].get("testName") != test_name:
-                  gaps.append(f"trx-not-exact:rows={len(rows)}")
+              outcomes = {"Passed", "Failed", "Aborted", "Error", "Inconclusive", "NotExecuted", "Timeout"}
+              counts = Counter(row.get("outcome") if row.get("outcome") in outcomes else "Unknown" for row in rows)
+              exact = [row for row in rows if row.get("testName") == test_name]
+              suite_failed = any(counts[key] for key in ("Failed", "Aborted", "Error", "Inconclusive", "Timeout", "Unknown"))
+              summary = document.find("./{*}ResultSummary")
+              reported_outcome = summary.get("outcome") if summary is not None else None
+              if reported_outcome not in {"Completed", "Failed", "Aborted", "Error", "Inconclusive", "Timeout"}:
+                  reported_outcome = "Unknown"
+              completed_summary = (
+                  reported_outcome == ("Failed" if suite_failed else "Completed")
+                  and not any(counts[key] for key in ("Aborted", "Error", "Inconclusive", "Timeout", "Unknown"))
+              )
+              suite = {"rows": len(rows), "completed": counts["Passed"] + counts["Failed"],
+                       "outcomes": dict(counts), "exactTarget": len(exact),
+                       "reportedOutcome": reported_outcome, "completedSummary": completed_summary,
+                       "unrelatedFailures": sum(row.get("outcome") not in {"Passed", "NotExecuted"}
+                                                for row in rows if row.get("testName") != test_name),
+                       "status": "failed" if suite_failed else "passed"}
+              put(out, "suite-trx-counts.json", json.dumps(suite, indent=2) + "\n")
+              notes.extend([f"suite_trx_rows={len(rows)}", f"suite_trx_completed={suite['completed']}",
+                            f"suite_unrelated_failures={suite['unrelatedFailures']}", f"suite_status={suite['status']}"])
+              if not completed_summary:
+                  gaps.append("suite-trx-summary-incomplete-or-inconsistent")
+              if list(raw.glob("*.trx")) != [path] or len(rows) <= 2000 or len(exact) != 1:
+                  gaps.append(f"trx-coverage-not-qualified:rows={len(rows)}:exact={len(exact)}")
                   return None
-              row = rows[0]
+              row = exact[0]
               outcome = row.get("outcome")
-              if outcome not in {"Passed", "Failed", "Aborted", "Error", "Inconclusive", "NotExecuted", "Timeout"}:
+              if outcome not in outcomes:
                   outcome = "Unknown"
               stdout = {line.strip() for line in row.findtext("./{*}Output/{*}StdOut", default="").splitlines()}
-              result = {"testName": test_name, "outcome": outcome,
-                        "fixtureMarkers": [marker for marker in (write_marker, read_marker) if marker in stdout]}
+              result = {"testName": test_name, "outcome": outcome, "suite": suite,
+                        "fixtureMarkers": [marker for marker in (write_marker, read_marker) if marker in stdout],
+                        "replacementReadObserved": any(line.startswith("Replacement container read sentinel:") for line in stdout)}
               timing_patterns = {
                   "duration": r"(?:\d+\.)?\d\d:\d\d:\d\d(?:\.\d{1,9})?",
                   "startTime": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)",
@@ -505,6 +607,8 @@ jobs:
                             f"fixture_read_marker={read_marker in stdout}"])
               if outcome not in {"Passed", "Failed"}:
                   gaps.append("trx-outcome-incomplete")
+              if any(result[key] is None for key in timing_patterns):
+                  gaps.append("trx-target-timing-missing-or-invalid")
               if outcome == "Passed" and (write_marker not in stdout or read_marker not in stdout):
                   gaps.append("passed-trx-missing-fixture-markers")
               return result
@@ -528,7 +632,7 @@ jobs:
                       )
               except OSError as error:
                   put(out, "result.txt", f"capture_gap=docker-event-launch: docker events: {error.strerror} (errno {error.errno})\n")
-                  return "capture-gap"
+                  return "capture-gap", "unknown"
               with stream.stdout:
                   reader = threading.Thread(
                       target=capture_events, args=(stream.stdout, closing, drained, raw, events, ids, clients, gaps),
@@ -552,9 +656,9 @@ jobs:
                   gaps.append(f"expected-two-container-ids:observed={len(ids)}")
               containers = [save_container(raw, out, role, container, events, statuses, notes, gaps)
                             for role, container in zip(("first", "replacement"), ids)]
-              replacement_lsa_lines = 0
+              replacement_self_exit = False
               if len(containers) == 2:
-                  (first_identity, _), (replacement_identity, replacement_lsa_lines) = containers
+                  (first_identity, _), (replacement_identity, replacement_self_exit) = containers
                   if first_identity is not None and replacement_identity is not None:
                       if first_identity[0] != replacement_identity[0]:
                           gaps.append("container-image-ids-differ")
@@ -563,33 +667,49 @@ jobs:
               verify_replacement_order(events, ids, notes, gaps)
               result = save_trx(raw, out, notes, gaps)
               outcome = result["outcome"] if result else None
-              if (outcome == "Passed" and test_exit != 0) or (outcome == "Failed" and test_exit == 0):
-                  gaps.append("trx-and-mtp-exit-disagree")
+              suite_status = result["suite"]["status"] if result else "unknown"
+              # Native MTP 0/2 mean completed success/test failure. dotnet.sh preserves
+              # these codes; the workflow normalizer only remaps 8, which cannot qualify.
+              # Crashes/aborts can write a Failed partial TRX: retain its paired evidence
+              # but never promote it to a completed reproduction based on row count.
+              # https://learn.microsoft.com/dotnet/core/testing/microsoft-testing-platform-troubleshooting#exit-codes
+              if test_exit not in {0, 2}:
+                  gaps.append(f"mtp-session-not-completed:exit={test_exit}")
+                  suite_status = "incomplete"
+              elif result:
+                  expected_exit = 0 if suite_status == "passed" else 2
+                  notes.append(f"mtp_expected_completed_exit={expected_exit}")
+                  if test_exit != expected_exit:
+                      gaps.append("suite-trx-and-mtp-exit-disagree")
+                  if test_exit != expected_exit or not result["suite"]["completedSummary"]:
+                      suite_status = "incomplete"
               if gaps:
                   classification = "capture-gap"
               elif outcome == "Passed":
                   classification = "passed"
               # A readiness error by itself is not this signature. The first INSERT must
               # have succeeded, and LSA must be logged by the verified replacement.
-              elif replacement_lsa_lines and result["fixtureMarkers"] == [write_marker]:
+              elif (outcome == "Failed" and replacement_self_exit and result["fixtureMarkers"] == [write_marker]
+                    and not result["replacementReadObserved"]):
                   classification = "exact-lsa-failure"
               else:
                   classification = "other-test-failure"
               if classification != "passed":
                   save_diagnostics(raw, out, "test", ("stdout", "stderr"), "test-diagnostics.txt")
               put(out, "result.txt", "\n".join(notes + [f"capture_gap={gap}" for gap in gaps]) + "\n")
-              return classification
+              return classification, suite_status
 
           evidence = pathlib.Path(os.environ["EVIDENCE"])
           runner_index = int(os.environ["RUNNER_INDEX"])
-          def write_runner_result(classification):
-              put(evidence, "runner-result.txt", f"runner_index={runner_index}\nclassification={classification}\n")
+          def write_runner_result(classification, suite_status):
+              put(evidence, "runner-result.txt",
+                  f"runner_index={runner_index}\nclassification={classification}\nsuite_status={suite_status}\n")
 
-          write_runner_result("capture-gap")
-          classification = attempt()
-          write_runner_result(classification)
-          print(f"SQL restart runner #{runner_index}: {classification}; see diagnostic artifact.", flush=True)
-          if classification != "passed":
+          write_runner_result("capture-gap", "unknown")
+          classification, suite_status = attempt()
+          write_runner_result(classification, suite_status)
+          print(f"SQL restart: {classification}; full suite: {suite_status}; see diagnostic artifact.", flush=True)
+          if classification != "passed" or suite_status != "passed":
               raise SystemExit(1)
           PY
 
@@ -604,21 +724,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Require uploaded canary pass evidence
-        if: ${{ success() && inputs.runner-index == 1 }}
+      - name: Require uploaded full-suite pass evidence
+        if: success()
         shell: bash
         env:
           ARTIFACT_ID: ${{ steps.upload_evidence.outputs.artifact-id }}
         run: |
           EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
           if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::The canary upload did not return a positive artifact ID.'
+            echo '::error::The diagnostic upload did not return a positive artifact ID.'
             exit 1
           fi
           if [[ ! -s "$EVIDENCE/runner-result.txt" ||
-                $(< "$EVIDENCE/runner-result.txt") != $'runner_index=1\nclassification=passed' ]] ||
-              ! jq -e --arg exact "$TEST_NAME" '.testName == $exact and .outcome == "Passed"' \
+                $(< "$EVIDENCE/runner-result.txt") != $'runner_index=1\nclassification=passed\nsuite_status=passed' ]] ||
+              ! jq -e --arg exact "$TEST_NAME" '.testName == $exact and .outcome == "Passed" and
+                .suite.rows > 2000 and .suite.exactTarget == 1 and .suite.status == "passed"' \
                 "$EVIDENCE/attempt-1/sql-restart-trx-result.json" > /dev/null; then
-            echo '::error::The canary artifact is missing exact passing test evidence.'
+            echo '::error::The diagnostic artifact is missing full-suite passing evidence.'
             exit 1
           fi

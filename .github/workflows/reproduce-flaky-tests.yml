@@ -69,9 +69,9 @@ jobs:
         run: |
           cat >> "$GITHUB_ENV" <<'EOF'
           TEST_PROJECT=Hosting.Azure
-          TEST_FILTER=--filter-method Aspire.Hosting.Azure.Tests.AzureSqlExtensionsTests.RunAsEmulatorWithDataVolumePersistsStateBetweenContainerRecreations
+          TEST_FILTER=--filter-not-trait quarantined=true --filter-not-trait outerloop=true
           TARGET_OSES=ubuntu-latest
-          RUNNERS_PER_OS=100
+          RUNNERS_PER_OS=1
           ITERATIONS_PER_RUNNER=1
           EOF
 
@@ -132,20 +132,11 @@ jobs:
           IFS=',' read -ra OSES <<< "${{ env.TARGET_OSES }}"
           RUNNERS=${{ env.RUNNERS_PER_OS }}
 
-          FIRST=1
-          if [[ "$GITHUB_REPOSITORY" == radical/aspire ]]; then
-            if [[ "$TARGET_OSES" != ubuntu-latest || "$RUNNERS" != 100 ]]; then
-              echo '::error::SQL diagnosis requires exactly 100 ubuntu-latest runners.'
-              exit 1
-            fi
-            FIRST=2 # Runner #1 is the canary, not a fan-out job.
-          fi
-
           ENTRIES=""
           TOTAL=0
           for os in "${OSES[@]}"; do
             os=$(echo "$os" | xargs)
-            for i in $(seq "$FIRST" "$RUNNERS"); do
+            for i in $(seq 1 "$RUNNERS"); do
               if [ -n "$ENTRIES" ]; then ENTRIES="$ENTRIES,"; fi
               ENTRIES="${ENTRIES}{\"os\":\"${os}\",\"index\":${i}}"
               TOTAL=$((TOTAL + 1))
@@ -153,7 +144,7 @@ jobs:
           done
 
           MATRIX="{\"include\":[${ENTRIES}]}"
-          PLANNED=$((TOTAL + FIRST - 1))
+          PLANNED=$TOTAL
           {
             echo "matrix=$MATRIX"
             echo "runner_count=$PLANNED"
@@ -166,8 +157,9 @@ jobs:
           echo "Each runner will execute ${{ env.ITERATIONS_PER_RUNNER }} iterations"
           echo "Total test executions: $(( PLANNED * ${{ env.ITERATIONS_PER_RUNNER }} ))"
 
-  sql_canary:
-    name: "SQL restart ubuntu-latest #1 (canary)"
+  sql_full_suite:
+    # Dedicated manual fork diagnostic; no upstream PR test-selection route.
+    name: "SQL restart under original Hosting.Azure suite load"
     needs: setup
     if: >-
       ${{
@@ -183,31 +175,6 @@ jobs:
     with:
       runner-index: 1
       runner-label: ubuntu-latest
-      test-project: ${{ needs.setup.outputs.test_project }}
-      test-filter: ${{ needs.setup.outputs.test_filter }}
-      iterations: ${{ needs.setup.outputs.iterations }}
-
-  sql_reproduce:
-    name: "SQL restart ${{ matrix.os }} #${{ matrix.index }}"
-    needs: [setup, sql_canary]
-    if: >-
-      ${{
-        github.repository == 'radical/aspire' &&
-        github.ref == 'refs/heads/sql-emulator-restart-diagnosis' &&
-        github.event_name == 'workflow_dispatch' &&
-        github.run_attempt == '1' &&
-        needs.sql_canary.result == 'success'
-      }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 20
-      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
-    uses: ./.github/workflows/scratch-sql-emulator-restart.yml
-    with:
-      runner-index: ${{ matrix.index }}
-      runner-label: ${{ matrix.os }}
       test-project: ${{ needs.setup.outputs.test_project }}
       test-filter: ${{ needs.setup.outputs.test_filter }}
       iterations: ${{ needs.setup.outputs.iterations }}
@@ -519,8 +486,8 @@ jobs:
         run: exit 1
 
   sql_results:
-    name: SQL restart matrix results
-    needs: [setup, sql_canary, sql_reproduce]
+    name: SQL restart full-suite result
+    needs: [setup, sql_full_suite]
     if: >-
       ${{
         always() &&
@@ -532,28 +499,29 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Summarize canary and matrix outcomes
+      - name: Summarize the single full-suite diagnostic
         shell: bash
         env:
           SETUP_RESULT: ${{ needs.setup.result }}
-          CANARY_RESULT: ${{ needs.sql_canary.result }}
-          MATRIX_RESULT: ${{ needs.sql_reproduce.result }}
-          RUNNER_COUNT: ${{ needs.setup.outputs.runner_count }}
+          SUITE_RESULT: ${{ needs.sql_full_suite.result }}
         run: |
           {
             echo '## SQL emulator restart diagnosis'
             echo
-            echo "Planned: ${RUNNER_COUNT:-unknown} ubuntu-latest Linux x64 runners (including the canary) × one exact test."
+            echo 'Planned: one ubuntu-latest Linux x64 runner × one original Hosting.Azure suite.'
             echo
-            echo "| Matrix setup | Canary (#1) | Test matrix (#2–100) |"
-            echo "|--------------|-------------|----------------------|"
-            echo "| $SETUP_RESULT | $CANARY_RESULT | $MATRIX_RESULT |"
+            echo "| Setup | Full suite |"
+            echo "|-------|------------|"
+            echo "| $SETUP_RESULT | $SUITE_RESULT |"
             echo
-            echo 'The matrix runs only after the canary passes with validated, uploaded evidence.'
-            echo 'Check the `sql-restart-ubuntu-latest-*` artifacts for per-runner classifications.'
+            echo 'Discovery and TRX must each contain over 2000 cases and exactly one target.'
+            echo 'Check `sql-restart-ubuntu-latest-1` for the SQL classification and separate suite outcome.'
+            echo 'Unrelated suite failures still fail the job, even when the SQL case passes.'
             echo 'Cancelled jobs or missing artifacts are not passing observations.'
             echo 'An exact LSA result requires a failed exact test after the first INSERT,'
             echo 'verified pinned images, same named volume and first lifecycle, and the exact'
-            echo 'LSA status in the replacement container logs. A readiness failure alone does not qualify.'
+            echo 'flush and launch failures before replacement die (exit 1), with no preceding'
+            echo 'replacement kill/OOM, SQL readiness, or read. A readiness failure alone does not qualify.'
+            echo 'Observed first signals and die status are reported independently, without a causal claim.'
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$SETUP_RESULT" == success && "$CANARY_RESULT" == success && "$MATRIX_RESULT" == success ]]
+          [[ "$SETUP_RESULT" == success && "$SUITE_RESULT" == success ]]
