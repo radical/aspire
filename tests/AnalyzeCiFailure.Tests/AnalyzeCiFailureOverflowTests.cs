@@ -13,6 +13,59 @@ namespace Infrastructure.Tests;
 /// <summary>Exercises aggregate issue publication without discarding independent causes or history.</summary>
 public sealed partial class AnalyzeCiFailureWorkflowTests
 {
+    [Theory]
+    [InlineData(false, 3, 0)]
+    [InlineData(false, 2, 1)]
+    [InlineData(false, 1, 1)]
+    [InlineData(true, 3, 1)]
+    [RequiresTools(["bash", "git", "jq"])]
+    public async Task ScheduledBatchAcceptsChangedCausesOnlyForLaterAttemptsAfterCompletion(bool unfinished, int attempt, int exitCode)
+    {
+        await WriteScheduledOverflowFixtureAsync(causeCount: 11);
+        var bundle = TransientJson.Read<EvidenceBundle>(await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json")));
+        var proposal = TransientJson.Read<AnalysisProposal>(await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json")));
+        bundle = bundle with { Run = bundle.Run with { Attempt = 2 } };
+        proposal = proposal with { Run = proposal.Run with { Attempt = 2 } };
+        await File.WriteAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json"), TransientJson.Write(bundle));
+        await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json"), TransientJson.Write(proposal));
+        Assert.Equal(3, (await RunSuccessfulGroupedPublicationAsync(useTypedProposal: true)).ExitCode);
+        var fakeGh = Path.Combine(Assert.Single(Directory.GetDirectories(_workspace.Path, "fake-bin-*")), "gh");
+        if (!unfinished)
+        {
+            Assert.Equal(0, (await RunTypedPublicationCommandAsync(fakeGh, "2026-10-21T01:00:00Z")).ExitCode);
+        }
+        var runPath = Path.Combine(_workspace.Path, "memory-repo/runs/123.json");
+        var cause = Assert.IsType<NewCauseProposal>(proposal.Causes[0]);
+        proposal = proposal with
+        {
+            Run = proposal.Run with { Attempt = attempt },
+            Causes = [cause with { Definition = cause.Definition! with { Id = "later-cause" } }],
+        };
+        bundle = bundle with { Run = bundle.Run with { Attempt = attempt } };
+        await File.WriteAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json"), TransientJson.Write(bundle));
+        await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json"), TransientJson.Write(proposal));
+        var before = (await ReadHttpRequestsAsync()).Count(request => request!["method"]!.GetValue<string>() != "GET");
+
+        var result = await RunTypedPublicationCommandAsync(fakeGh, "2026-10-21T02:00:00Z");
+
+        Assert.True(result.ExitCode == exitCode, result.Output);
+        if (exitCode == 0)
+        {
+            var completed = JsonNode.Parse(await File.ReadAllTextAsync(runPath))!;
+            Assert.Empty(completed["pending_cause_ids"]!.AsArray());
+            Assert.Equal("later-cause", Assert.Single(completed["causes"]!.AsArray())!.GetValue<string>());
+            Assert.Equal(3, completed["run_attempt"]!.GetValue<int>());
+            var issues = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "issue.json")))!.AsArray();
+            Assert.Equal(12, issues.Count);
+            Assert.Single(issues, issue => issue!["body"]!.GetValue<string>().StartsWith("<!-- ci-failure-cause:later-cause -->", StringComparison.Ordinal));
+        }
+        else
+        {
+            Assert.Contains("cause membership changed", result.Output, StringComparison.Ordinal);
+            Assert.Equal(before, (await ReadHttpRequestsAsync()).Count(request => request!["method"]!.GetValue<string>() != "GET"));
+        }
+    }
+
     [Fact]
     [RequiresTools(["bash", "git", "jq"])]
     public async Task ScheduledOverflowPublishesBoundedIndividualBatchesAndReplaysWithoutWrites()
@@ -129,6 +182,69 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
         Assert.Equal(11, updated.Count);
         Assert.Equal("closed", updated[0]!["state"]!.GetValue<string>());
         Assert.Contains("Operator closed this episode.", updated[0]!["body"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [RequiresTools(["bash", "git", "jq"])]
+    public async Task ClosedSuccessorReceiptRepairsPredecessorLinkAfterPushFailure()
+    {
+        await WriteScheduledOverflowFixtureAsync(causeCount: 1);
+        Assert.Equal(0, (await RunSuccessfulGroupedPublicationAsync(useTypedProposal: true)).ExitCode);
+        var issuesPath = Path.Combine(_workspace.Path, "issue.json");
+        var issues = JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray();
+        issues[0]!["state"] = "closed";
+        await File.WriteAllTextAsync(issuesPath, issues.ToJsonString());
+        var bundle = TransientJson.Read<EvidenceBundle>(await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json")));
+        var proposal = TransientJson.Read<AnalysisProposal>(await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json")));
+        var cause = Assert.IsType<NewCauseProposal>(Assert.Single(proposal.Causes));
+        bundle = bundle with
+        {
+            Run = bundle.Run with { Id = 124, Url = "https://github.com/microsoft/aspire/actions/runs/124" },
+            PriorCauseIdentities = [new PriorCauseIdentity { Id = cause.Definition!.Id!, Type = cause.Definition.Type }],
+        };
+        proposal = proposal with
+        {
+            Run = proposal.Run with { Id = 124 },
+            Causes = [new ExistingCauseProposal { Id = cause.Definition!.Id, JobIds = cause.JobIds, TestRefs = cause.TestRefs, Reason = "Same observed mechanism" }],
+        };
+        await File.WriteAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json"), TransientJson.Write(bundle));
+        await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json"), TransientJson.Write(proposal));
+        await WriteExecutableAsync(Path.Combine(_workspace.Path, "remote.git/hooks/pre-receive"), """
+            #!/usr/bin/env bash
+            calls=0
+            if [ -f successor-push-count ]; then calls="$(cat successor-push-count)"; fi
+            calls=$((calls + 1))
+            printf '%s\n' "$calls" > successor-push-count
+            if [ "$calls" = 2 ]; then
+              printf '%s\n' 'injected successor-link push failure' >&2
+              exit 1
+            fi
+            """);
+        var fakeGh = Path.Combine(Assert.Single(Directory.GetDirectories(_workspace.Path, "fake-bin-*")), "gh");
+
+        var failure = await RunTypedPublicationCommandAsync(fakeGh, "2026-10-22T01:00:00Z");
+
+        Assert.Equal(1, failure.ExitCode);
+        Assert.Contains("injected successor-link push failure", failure.Output, StringComparison.Ordinal);
+        var remote = await RunProcessAsync("git",
+            ["--no-pager", "--git-dir", "remote.git", "show", "refs/heads/memory/ci-failure-analysis:causes/cause-1.json"]);
+        Assert.Equal("https://github.com/microsoft/aspire/issues/77", JsonNode.Parse(remote.Output)!["issue_url"]!.GetValue<string>());
+        issues = JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray();
+        Assert.Equal(2, issues.Count);
+        issues[1]!["state"] = "closed";
+        await File.WriteAllTextAsync(issuesPath, issues.ToJsonString());
+        // Recovery must start with remote history, not the failed local link commit.
+        Directory.Delete(Path.Combine(_workspace.Path, "memory-repo"), recursive: true);
+        var mutations = (await ReadHttpRequestsAsync()).Count(request => request!["method"]!.GetValue<string>() != "GET");
+
+        var recovered = await RunTypedPublicationCommandAsync(fakeGh, "2026-10-22T01:00:00Z");
+
+        Assert.True(recovered.ExitCode == 0, recovered.Output);
+        Assert.Equal(mutations, (await ReadHttpRequestsAsync()).Count(request => request!["method"]!.GetValue<string>() != "GET"));
+        Assert.True(JsonNode.DeepEquals(issues, JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))));
+        remote = await RunProcessAsync("git",
+            ["--no-pager", "--git-dir", "remote.git", "show", "refs/heads/memory/ci-failure-analysis:causes/cause-1.json"]);
+        Assert.Equal("https://github.com/microsoft/aspire/issues/78", JsonNode.Parse(remote.Output)!["issue_url"]!.GetValue<string>());
     }
 
     [Theory]

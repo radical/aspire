@@ -518,7 +518,8 @@ A recurrence after closure creates a fresh canonical issue containing a
 closed issue. Issue discovery checks the managed occurrence receipt as well as
 the current history link, recovering a successful create whose link push failed.
 A closed issue already recording the same run is a replay, not a recurrence.
-Replaying an older episode does not rewind the current issue link.
+Its receipt repairs a stale predecessor link even if the successor was closed
+before recovery. Replaying an older episode does not rewind the current issue link.
 Matching uses managed `ci-failure-cause` identity and compatible cause type;
 manually filed `failing-test-signature` issues are not automatically reused.
 Test-name equality alone does not establish a shared mechanism.
@@ -544,8 +545,9 @@ observations without introducing flaky-test identities into cause history.
 Scheduled sources retain individual cause issues above ten signatures. Each
 `publish` invocation handles at most ten pending causes. The run record stores
 `pending_cause_ids` before issue effects and advances it with confirmed issue
-links after a successful batch. An empty set means complete; a nonempty set
-returns exit 3 and a pending diagnostic, not publication success.
+links after a successful batch. An empty set means that attempt is complete; a
+later validated attempt can start publication with a different cause set. A
+nonempty set returns exit 3 and a pending diagnostic, not publication success.
 
 The existing publication job revalidates the same captured evidence and proposal
 for every batch, waits five minutes between batches, and accepts only exit 0 as

@@ -15,22 +15,46 @@ namespace Infrastructure.Tests;
 public sealed partial class AnalyzeCiFailureWorkflowTests
 {
     [Theory]
-    [InlineData(true, "unsupported", 1)]
-    [InlineData(true, "oversized", 1)]
-    [InlineData(false, "unsupported", 0)]
-    [InlineData(false, "oversized", 0)]
+    [InlineData(true, "unsupported", false, 1)]
+    [InlineData(true, "oversized", false, 1)]
+    [InlineData(false, "unsupported", false, 0)]
+    [InlineData(false, "oversized", false, 0)]
+    [InlineData(true, "unsupported", true, 1)]
+    [InlineData(true, "invalid-contents", true, 1)]
+    [InlineData(true, "invalid-type", true, 1)]
+    [InlineData(false, "unsupported", true, 0)]
+    [InlineData(false, "invalid-contents", true, 0)]
+    [InlineData(false, "invalid-type", true, 0)]
     [RequiresTools(["bash", "git", "jq"])]
-    public async Task SmallScheduledReportsRejectUnwritableBodiesWhileCiKeepsItsWarningPolicy(bool scheduled, string shape, int exitCode)
+    public async Task SmallScheduledReportsRejectUnwritableBodiesWhileCiKeepsItsWarningPolicy(bool scheduled, string shape, bool mainBreakage, int exitCode)
     {
         await WriteScheduledOverflowFixtureAsync(causeCount: 1);
+        if (mainBreakage)
+        {
+            var (initialBundle, initialProposal) = AnalyzeCiFailureFixtures.Read(_workspace.Path);
+            var initialCause = Assert.IsType<NewCauseProposal>(Assert.Single(initialProposal.Causes));
+            initialProposal = initialProposal with
+            {
+                Jobs = [initialProposal.Jobs[0] with { Classification = JobClassification.MainRepositoryBreakage }],
+                Causes = [initialCause with { Definition = initialCause.Definition! with { Type = CauseType.MainRepositoryBreakage } }],
+            };
+            await File.WriteAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json"), TransientJson.Write(initialBundle));
+            await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "ci-analysis-output/proposal.json"), TransientJson.Write(initialProposal));
+        }
         var first = await RunSuccessfulGroupedPublicationAsync(useTypedProposal: true);
         Assert.True(first.ExitCode == 0, first.Output);
         var issuesPath = Path.Combine(_workspace.Path, "issue.json");
         var issues = JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray();
         var issue = Assert.Single(issues)!;
         var body = issue["body"]!.GetValue<string>();
-        body = shape == "oversized" ? body + new string('x', count: 65000) : body.Replace(
-            "<!-- ci-failure-occurrences:end -->", "<!-- operator-edited-occurrences:end -->", StringComparison.Ordinal);
+        body = shape switch
+        {
+            "oversized" => body + new string('x', count: 65000),
+            "invalid-contents" => body.Replace("<!-- ci-failure-occurrences:end -->",
+                "Operator notes inside history.\n<!-- ci-failure-occurrences:end -->", StringComparison.Ordinal),
+            "invalid-type" => body.Replace("**Type**: main-repository-breakage", "**Type**: operator-edited", StringComparison.Ordinal),
+            _ => body.Replace("<!-- ci-failure-occurrences:end -->", "<!-- operator-edited-occurrences:end -->", StringComparison.Ordinal),
+        };
         issue["body"] = body;
         await File.WriteAllTextAsync(issuesPath, issues.ToJsonString());
         var bundle = TransientJson.Read<EvidenceBundle>(await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json")));
@@ -44,7 +68,7 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
                 Event = scheduled ? "schedule" : "push",
                 WorkflowPath = scheduled ? ".github/workflows/tests-daily-smoke.yml" : ".github/workflows/ci.yml",
             },
-            PriorCauseIdentities = [new PriorCauseIdentity { Id = cause.Definition!.Id!, Type = CauseType.InfrastructureFailure }],
+            PriorCauseIdentities = [new PriorCauseIdentity { Id = cause.Definition!.Id!, Type = cause.Definition.Type }],
         };
         proposal = proposal with
         {
@@ -58,12 +82,25 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
             Path.Combine(Assert.Single(Directory.GetDirectories(_workspace.Path, "fake-bin-*")), "gh"), "2026-10-21T02:00:00Z");
 
         Assert.True(result.ExitCode == exitCode, result.Output);
-        Assert.Equal(body, Assert.Single(JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray())!["body"]!.GetValue<string>());
+        var updatedBody = Assert.Single(JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray())!["body"]!.GetValue<string>();
+        if (scheduled || !mainBreakage)
+        {
+            Assert.Equal(body, updatedBody);
+        }
+        else
+        {
+            Assert.Contains("::warning::", result.Output, StringComparison.Ordinal);
+        }
         var run = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "memory-repo/runs/124.json")))!;
         Assert.Null(run["pending_cause_ids"]);
-        Assert.Contains(scheduled
-            ? "Repair the issue and rerun publication with its original artifacts."
-            : "Skipping body update.", result.Output, StringComparison.Ordinal);
+        if (scheduled)
+        {
+            Assert.Contains("Repair the issue and rerun publication with its original artifacts.", result.Output, StringComparison.Ordinal);
+        }
+        else if (!mainBreakage)
+        {
+            Assert.Contains("Skipping body update.", result.Output, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
@@ -149,9 +186,11 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
         <!-- ci-failure-occurrences:end -->
         """;
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [RequiresTools(["bash", "jq", "git"])]
-    public async Task ClosedCauseRecurrenceCreatesLinkedIssueWithoutChangingClosedIssue()
+    public async Task ClosedCauseRecurrenceCreatesLinkedIssueWithoutChangingClosedIssue(bool successorClosedBeforeRecovery)
     {
         await WriteGroupedFixtureAsync();
         var previousBody = ExistingGroupedIssue.Replace("<!-- ci-failure-occurrences:end -->",
@@ -175,6 +214,13 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
         // Simulate recovery after issue creation but before the new link was pushed.
         stored["issue_url"] = "https://github.com/microsoft/aspire/issues/77";
         await File.WriteAllTextAsync(storedPath, stored.ToJsonString());
+        var issuesPath = Path.Combine(_workspace.Path, "issue.json");
+        var createdIssues = JsonNode.Parse(await File.ReadAllTextAsync(issuesPath))!.AsArray();
+        if (successorClosedBeforeRecovery)
+        {
+            createdIssues[1]!["state"] = "closed";
+        }
+        await File.WriteAllTextAsync(issuesPath, createdIssues.ToJsonString());
         var fakeGh = Path.Combine(Assert.Single(Directory.GetDirectories(_workspace.Path, "fake-bin-*")), "gh");
         var replay = await RunPublicationCommandAsync(fakeGh);
         Assert.True(replay.ExitCode == 0, replay.Output);
@@ -183,6 +229,8 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
         Assert.Equal(previousBody, issues[0]!["body"]!.GetValue<string>());
         Assert.Equal("closed", issues[0]!["state"]!.GetValue<string>());
         Assert.Equal(1, issues[1]!["body"]!.GetValue<string>().Split("[123](", StringSplitOptions.None).Length - 1);
+        Assert.Equal("https://github.com/microsoft/aspire/issues/78",
+            JsonNode.Parse(await File.ReadAllTextAsync(storedPath))!["issue_url"]!.GetValue<string>());
         issues[1]!["state"] = "closed";
         await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "issue.json"), issues.ToJsonString());
         var closedReplay = await RunPublicationCommandAsync(fakeGh);

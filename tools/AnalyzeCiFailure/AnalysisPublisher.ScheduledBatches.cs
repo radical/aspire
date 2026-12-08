@@ -21,7 +21,16 @@ internal sealed partial class AnalysisPublisher
         if (storedRun?["pending_cause_ids"] is { } storedPending)
         {
             pending = ReadIds(storedPending);
-            if (!causeIds.SetEquals(ReadIds(storedRun["causes"])) || !pending.IsSubsetOf(causeIds))
+            var storedCauseIds = ReadIds(storedRun["causes"]);
+            // A completed batch belongs to its captured attempt, not every future
+            // attempt of the run. Unfinished work must still resume unchanged.
+            if (pending.Count == 0 &&
+                storedRun["run_attempt"] is JsonValue value && value.TryGetValue<int>(out var attempt) &&
+                attempt > 0 && attempt < analysis.Bundle.Run.Attempt)
+            {
+                pending = causeIds;
+            }
+            else if (!causeIds.SetEquals(storedCauseIds) || !pending.IsSubsetOf(causeIds))
             {
                 throw new ValidationException("Scheduled publication cause membership changed. Resume with the original evidence and proposal.");
             }

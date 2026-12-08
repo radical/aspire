@@ -89,15 +89,10 @@ internal sealed partial class AnalysisPublisher
         }
         return new(existing, body, continuations,
             $"[CI Failure] {causes.Count.ToString(CultureInfo.InvariantCulture)} independent causes in run {runId}",
-            ScheduledIssueLabels(analysis, "ci-failure-cause", cause: null));
+            "ci-failure-cause");
 
         IEnumerable<string> Rows()
         {
-            var notification = ScheduledIssueNotification(analysis);
-            if (notification.Length > 0)
-            {
-                yield return notification;
-            }
             foreach (var item in causes)
             {
                 var id = MarkdownFormatting.CodeSpan(item.Cause.Id);

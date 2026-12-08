@@ -295,7 +295,14 @@ internal sealed partial class AnalysisPublisher
                 // Retrying publication of an already-recorded run is not a recurrence.
                 // Respect the operator's closure, including after a partial history push.
                 // An older run's receipt must not rewind the current episode link.
-                history["issue_url"] ??= $"https://github.com/{_repository}/issues/{GetValueText(issue["number"])}";
+                var recoveredNumber = GitHubJson.ReadRequiredId(issue["number"]);
+                var linked = Text(history["issue_url"]);
+                if (linked is null ||
+                    Regex.IsMatch(linked, $@"^https://github\.com/{Regex.Escape(_repository)}/issues/[1-9][0-9]*\z") &&
+                    recoveredNumber > TransientJson.ParseId(linked.Split('/')[^1]))
+                {
+                    history["issue_url"] = $"https://github.com/{_repository}/issues/{GetValueText(issue["number"])}";
+                }
                 Write(path, history);
                 _diagnostics.Receipt("issue-body", "skipped", new { cause = cause.Id, reason = "closed-run-already-recorded" });
                 continue;
@@ -441,7 +448,7 @@ internal sealed partial class AnalysisPublisher
             catch (ValidationException ex)
             {
                 Console.WriteLine($"::warning::Cause {cause.Id} has an unsupported occurrence section. Keeping existing body: {Display(ex.Message)}");
-                if (cause.Type != CauseType.MainRepositoryBreakage)
+                if (cause.Type != CauseType.MainRepositoryBreakage || analysis.Bundle.Run.Event == "schedule")
                 {
                     return canonical with { Body = null };
                 }
@@ -455,6 +462,10 @@ internal sealed partial class AnalysisPublisher
                 catch (ValidationException ex)
                 {
                     Console.WriteLine($"::warning::Unable to migrate main issue body for {cause.Id}: {Display(ex.Message)}");
+                    if (analysis.Bundle.Run.Event == "schedule")
+                    {
+                        return canonical with { Body = null };
+                    }
                 }
             }
         }
@@ -529,14 +540,14 @@ internal sealed partial class AnalysisPublisher
         return (JsonObject)ToNode(occurrence)!;
     }
 
-    private static string ScheduledIssueLabels(ValidatedAnalysis analysis, string labels, FailureCause? cause)
+    private static string ScheduledIssueLabels(ValidatedAnalysis analysis, string labels, FailureCause cause)
     {
         if (analysis.Bundle.Run.Event != "schedule")
         {
             return labels;
         }
         var additional = new List<string> { "automation-broken" };
-        if (analysis.Bundle.TestEvidence.Failures.Any(test => cause is null ||
+        if (analysis.Bundle.TestEvidence.Failures.Any(test =>
             cause.JobIds.Contains(NormalizedJsonNumber.Parse(test.JobId.ToString(System.Globalization.CultureInfo.InvariantCulture)))))
         {
             additional.Add("failing-test");
