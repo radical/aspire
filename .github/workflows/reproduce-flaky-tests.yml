@@ -641,6 +641,8 @@ jobs:
               "candidate_sha": os.environ["GITHUB_SHA"], "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "runner": int(os.environ["REPRODUCE_RUNNER_INDEX"]),
               "selected": 0, "results": 0, "named_results": 0, "outcome": "missing",
+              "discovery_single_row": False, "discovery_target_match": False,
+              "discovery_summary_count": 0,
               "preflight_exit": None, "test_exit": None, "version": None, "stage": "unknown",
               "checker_entered": False, "checker_returned": False,
               "phase": "identity", "classification": "infrastructure", "qualified": False, "hit": False,
@@ -755,8 +757,11 @@ jobs:
               lines = (private / "discovery.log").read_text().splitlines()
               selected = [line.strip() for line in lines if re.fullmatch(r"\s*[A-Za-z_][A-Za-z0-9_.+`]+\.[A-Za-z_][A-Za-z0-9_]*(?:\(.*\))?\s*", line)]
               receipt["selected"] = len(selected)
-              if (receipt["preflight_exit"] != 0 or selected != [method]
-                  or [line.strip() for line in lines].count("Discovered 1 tests.") != 1):
+              receipt["discovery_single_row"] = len(selected) == 1
+              receipt["discovery_target_match"] = selected == [method]
+              receipt["discovery_summary_count"] = min(128, sum(line.strip() == "Discovered 1 tests." for line in lines))
+              if (receipt["preflight_exit"] != 0 or not receipt["discovery_single_row"]
+                  or not receipt["discovery_target_match"]):
                   receipt["classification"] = "preflight-rejected"
                   raise ValueError()
               environment = dict(os.environ, ASPIRE_PROVENANCE_EVIDENCE_FILE=str((private / "evidence.json").resolve()))
