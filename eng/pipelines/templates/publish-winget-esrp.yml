@@ -1,4 +1,4 @@
-# Prepare the manifest tree for ESRP evaluation. ESRP submission is not configured.
+# Submit externally hosted installers through ESRP's single-release WinGet flow.
 parameters:
   - name: manifestArtifactPath
     type: string
@@ -10,6 +10,12 @@ parameters:
   - name: packageIdentifier
     type: string
     displayName: 'WinGet package identifier (e.g. Microsoft.Aspire)'
+  - name: dryRun
+    type: boolean
+  - name: owners
+    type: string
+  - name: approvers
+    type: string
 
 steps:
   - powershell: |
@@ -17,11 +23,12 @@ steps:
       $manifestRoot = '${{ parameters.manifestArtifactPath }}'
       $packageId = '${{ parameters.packageIdentifier }}'
 
-      $manifestDir = Get-ChildItem -Path $manifestRoot -Filter '*.yaml' -Recurse |
-        Select-Object -First 1 -ExpandProperty DirectoryName
-      if (-not $manifestDir) {
-        throw "No .yaml manifest files found in: $manifestRoot"
+      $manifestDirectories = @(Get-ChildItem -LiteralPath $manifestRoot -File -Filter '*.yaml' -Recurse |
+        Select-Object -ExpandProperty DirectoryName -Unique)
+      if ($manifestDirectories.Count -ne 1) {
+        throw "Expected one WinGet manifest directory in '$manifestRoot', found $($manifestDirectories.Count)."
       }
+      $manifestDir = $manifestDirectories[0]
 
       $submissionRoot = Join-Path '$(Build.StagingDirectory)' 'winget-esrp'
       if (Test-Path -LiteralPath $submissionRoot) {
@@ -58,9 +65,9 @@ steps:
           }
         }
 
-        if ([string]::IsNullOrWhiteSpace($version)) {
-          $version = Split-Path $manifestDir -Leaf
-        }
+      }
+      if ([string]::IsNullOrWhiteSpace($version)) {
+        throw "No PackageVersion found in required WinGet version manifest: $versionManifestPath"
       }
 
       # Strip quotes from values such as PackageVersion: "13.3.0" only for the path segment.
@@ -90,9 +97,17 @@ steps:
         throw "No locale manifests found for $packageId in $manifestStagingDirectory"
       }
 
-      # Stage the manifests in WinGet's repository layout for ESRP evaluation:
+      $manifests = @(Get-ChildItem -LiteralPath $manifestStagingDirectory -File -Filter '*.yaml')
+      foreach ($manifest in $manifests) {
+        if ($manifest.Name -notin @("$packageId.yaml", "$packageId.installer.yaml") -and
+            $manifest.Name -notlike "$packageId.locale.*.yaml") {
+          throw "Unexpected file in WinGet submission: $($manifest.Name)"
+        }
+      }
+
+      # ESRP expects one package in the WinGet repository hierarchy:
       # manifests/<first-letter>/<identifier segments>/<version>, e.g. manifests/m/Microsoft/Aspire/13.3.0.
-      # This is WinGet's layout; whether ESRP requires it is unconfirmed because submission is not configured.
+      # https://eng.ms/cid/e43f7307-95ad-42d8-a681-004c23872474/fid/0b47cb3930f786a2d3643e5225554812d96ee09d0d37d1f1ec726be91032f25e
       $destination = Join-Path $submissionRoot 'manifests'
       $segments = @($packageId.Substring(0, 1).ToLowerInvariant()) + $packageId.Split('.') + @($version)
       foreach ($segment in $segments) {
@@ -108,5 +123,32 @@ steps:
       Get-ChildItem -LiteralPath $destination -File | Sort-Object Name | ForEach-Object {
         Write-Host "  $($_.Name)"
       }
-      Write-Host "Preparation only: ESRP was not invoked and no WinGet PR was submitted."
     displayName: '🟣Prepare WinGet ESRP manifest tree'
+
+  # MicroBuild.Publish does not expose the Winget intent. Reuse its npm registration
+  # with the direct task; Winget/WingetExternal retains the original installer URLs.
+  # The registration and package authorization must cover Microsoft.Aspire.
+  - ${{ if eq(parameters.dryRun, false) }}:
+    - task: EsrpRelease@14
+      displayName: 'Submit WinGet manifests through ESRP'
+      inputs:
+        connectedservicename: 'EsrpThirdPartyPackageManager'
+        usemanagedidentity: true
+        keyvaultname: 'DevDiv3rdPartyPkgMngrKV'
+        signcertname: 'DevDiv3rdPartyPkgMngr'
+        clientid: '15908223-fc42-4083-bd72-71dedfdac47f'
+        intent: 'Winget'
+        contenttype: 'WingetExternal'
+        contentsource: 'Folder'
+        folderlocation: '$(Build.StagingDirectory)/winget-esrp/manifests'
+        waitforreleasecompletion: true
+        owners: '${{ parameters.owners }}'
+        approvers: '${{ parameters.approvers }}'
+        serviceendpointurl: 'https://api.esrp.microsoft.com'
+        mainpublisher: 'ESRPRELPACMAN'
+        domaintenantid: '975f013f-7f24-47e8-a7d3-abc4752bf346'
+
+  - ${{ if eq(parameters.dryRun, true) }}:
+    - powershell: |
+        Write-Host 'Dry run: prepared WinGet manifests; ESRP was not invoked and no WinGet PR was submitted.'
+      displayName: 'Skip WinGet ESRP submission (dry run)'

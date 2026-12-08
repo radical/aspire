@@ -130,7 +130,8 @@ Before starting a release:
    | `SkipNpmPointerPublish` | Set `true` if the pointer package published but a later validation or promotion step failed. Registry validation still runs. | `false` |
    | `SkipChannelPromotion` | Set `true` if re-running after darc success. | `false` |
    | `SkipWinGetPublish` | Set `true` if re-running a stable release after WinGet success. Prerelease releases skip WinGet automatically. | `false` |
-   | `UseEsrpForWinGet` | Prepare a WinGet manifest tree for ESRP evaluation; requires `DryRun=true` and does not submit anything. | `false` |
+   | `UseEsrpForWinGet` | Submit stable WinGet manifests through ESRP instead of `wingetcreate`. `DryRun=true` stages manifests without submitting. | `false` |
+   | `WinGetPublishOwners` / `WinGetPublishApprovers` | Separate Microsoft aliases or emails for the WinGet ESRP release owner and approver. Each accepts one contact. | `joperezr` / `adamratzman` |
    | `SkipGitHubTasks` | Set `true` to skip dispatching the GH workflow. | `false` |
    | `SkipReleaseAssets` | Set `true` to skip uploading `aspire-cli-*` assets to the GitHub release. | `false` |
    | `SkipNixPackageUpdate` | Set `true` if the Nix flake update was already added to the baseline version PR. Stable releases dispatch the updater with checksums from the source build; prereleases skip it. | `false` |
@@ -173,13 +174,37 @@ The npm release path validates Windows, Linux, and macOS install summaries, publ
 
 > **Tip**: Use `DryRun: true` to test end-to-end without publishing, promoting, tagging, creating PRs, or uploading release assets. The dry-run state is propagated to the GitHub workflow as `dry_run: true`.
 
-### WinGet ESRP preparation
+### WinGet ESRP publishing
 
-The default WinGet release path continues to submit with `wingetcreate`. For a stable-release dry run, setting `UseEsrpForWinGet=true` selects the independent `publish-winget-esrp.yml` template, which prepares the manifest tree under `manifests/m/Microsoft/Aspire/<version>` without running WinGet publishing or calling ESRP. It applies the normal version extraction and `ReleaseNotesUrl` rewrite to staged manifests. The pipeline rejects this option when `DryRun=false`, before the release publishing jobs run.
+For stable releases, `UseEsrpForWinGet=true` submits manifests through ESRP.
+`SkipWinGetPublish=true` skips the job, and prereleases skip it automatically.
+The default remains `wingetcreate`; the two submission paths are mutually exclusive.
+`DryRun=true` validates contacts and stages manifests but omits the ESRP task.
+Live ESRP publishing does not require a separate preparation-only run.
 
-ESRP submission is not configured. Before enabling it, confirm Aspire's WinGet onboarding, an authorized ESRP service connection and managed identity, required signing credentials and owner/approver configuration, and package ownership coordination with the WinGet team. Confirm the task inputs and whether the MicroBuild publishing wrapper supports this scenario. Ownership coordination can take several business days.
+The ESRP path uses the same `EsrpThirdPartyPackageManager` service connection,
+registration, Key Vault, and signing certificate as npm. It invokes
+`EsrpRelease@14` directly because the MicroBuild publishing wrapper does not
+expose the `Winget` intent. `WinGetPublishOwners` and
+`WinGetPublishApprovers` must identify separate eligible Microsoft contacts.
+Contacts are validated before any publishing or promotion, only when the
+stable WinGet ESRP path is selected.
+The release waits for ESRP completion, with a five-hour job timeout.
 
-The manifest's installer URLs point to `ci.dot.net`, not GitHub release assets; they must be publicly reachable when a future ESRP submission runs. A successful ESRP submission would mean validation and PR creation, not that the PR has merged or the package is available. The dry-run preparation does not verify either installer reachability or ESRP onboarding.
+The task uses the documented single-release `Winget` / `WingetExternal`
+flow. It submits one package in the WinGet repository hierarchy, rewrites
+`ReleaseNotesUrl` to `https://aspire.dev`, and retains the original
+`ci.dot.net` installer URLs. Those URLs must be publicly reachable at submission
+time. See the [ESRP WinGet guide (internal)](https://eng.ms/cid/e43f7307-95ad-42d8-a681-004c23872474/fid/0b47cb3930f786a2d3643e5225554812d96ee09d0d37d1f1ec726be91032f25e).
+
+Before the first live run, verify the release pipeline can use the shared
+connection for `Microsoft.Aspire` and that the configured contacts have the
+required publishing rights. A dry run does not exercise authentication,
+ESRP scanning, or upstream submission. Successful validation can create an
+automatically merged upstream PR; do not use a live run as a harmless probe.
+After ESRP completes, confirm the upstream PR and WinGet availability.
+If a run fails or times out after submission, inspect its ESRP release and
+upstream PR before retrying to avoid duplicate submissions.
 
 ### Step 2: Prepare a VS Code extension release PR
 

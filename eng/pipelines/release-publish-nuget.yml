@@ -80,9 +80,19 @@ parameters:
     default: false
 
   - name: UseEsrpForWinGet
-    displayName: '[Advanced] Prepare WinGet for ESRP (dry run only)'
+    displayName: '[Advanced] Publish WinGet through ESRP instead of wingetcreate'
     type: boolean
     default: false
+
+  - name: WinGetPublishOwners
+    displayName: '[Advanced] WinGet ESRP owner (single Microsoft alias or email)'
+    type: string
+    default: 'joperezr'
+
+  - name: WinGetPublishApprovers
+    displayName: '[Advanced] WinGet ESRP approver (single Microsoft alias or email; must differ from the owner)'
+    type: string
+    default: 'adamratzman'
 
   - name: SkipGitHubTasks
     displayName: '[Advanced] Skip GitHub Tasks dispatch (re-run after success)'
@@ -257,13 +267,33 @@ extends:
             steps:
               - checkout: none
 
-              - powershell: |
-                  # Reject this combination before any release publishing jobs run.
-                  if ('${{ parameters.UseEsrpForWinGet }}' -eq 'true' -and '${{ parameters.DryRun }}' -ne 'true') {
-                    Write-Error "WinGet ESRP preparation only supports DryRun=true. ESRP publishing is not configured."
-                    exit 1
-                  }
+              - ${{ if and(eq(parameters.UseEsrpForWinGet, true), eq(parameters.SkipWinGetPublish, false), eq(parameters.IsPrerelease, false)) }}:
+                # Fail contact configuration before any release publishing or promotion.
+                - powershell: |
+                    $ErrorActionPreference = 'Stop'
+                    $contacts = @{}
+                    foreach ($entry in @(
+                      @{ Name = 'owner'; Value = $env:WINGET_ESRP_OWNERS },
+                      @{ Name = 'approver'; Value = $env:WINGET_ESRP_APPROVERS }
+                    )) {
+                      $alias = ([string]$entry.Value).Trim().ToLowerInvariant()
+                      if ($alias -notmatch '^[a-z][a-z0-9-]*(?:@microsoft\.com)?$') {
+                        throw "WinGet ESRP $($entry.Name) must be a single Microsoft alias or @microsoft.com email."
+                      }
+                      $contacts[$entry.Name] = ($alias -replace '@microsoft\.com$', '') + '@microsoft.com'
+                    }
+                    if ($contacts.owner -eq $contacts.approver) {
+                      throw 'WinGet ESRP owner and approver must differ.'
+                    }
+                    Write-Host "##vso[task.setvariable variable=owners;isOutput=true]$($contacts.owner)"
+                    Write-Host "##vso[task.setvariable variable=approvers;isOutput=true]$($contacts.approver)"
+                  name: ValidateWinGetContacts
+                  displayName: 'Validate WinGet ESRP contacts'
+                  env:
+                    WINGET_ESRP_OWNERS: ${{ parameters.WinGetPublishOwners }}
+                    WINGET_ESRP_APPROVERS: ${{ parameters.WinGetPublishApprovers }}
 
+              - powershell: |
                   Write-Host "=== Prepare Artifacts Stage ==="
                   Write-Host "Source Build ID: $(resources.pipeline.aspire-build.runID)"
                   Write-Host "Source Build Name: $(resources.pipeline.aspire-build.runName)"
@@ -817,7 +847,7 @@ extends:
                   Write-Host "Skip npm RID Publish: ${{ parameters.SkipNpmRidPublish }}"
                   Write-Host "Skip npm Pointer Publish: ${{ parameters.SkipNpmPointerPublish }}"
                   Write-Host "Skip Channel Promotion: ${{ parameters.SkipChannelPromotion }}"
-                  Write-Host "Prepare WinGet for ESRP: ${{ parameters.UseEsrpForWinGet }}"
+                  Write-Host "Publish WinGet through ESRP: ${{ parameters.UseEsrpForWinGet }}"
                   Write-Host "Skip Nix Package Update: ${{ parameters.SkipNixPackageUpdate }}"
                   $installerOnlyMode = (
                     "${{ parameters.SkipNuGetPublish }}" -eq "true" -and
@@ -2334,7 +2364,14 @@ extends:
                 eq('${{ parameters.SkipWinGetPublish }}', 'false'),
                 eq('${{ parameters.IsPrerelease }}', 'false')
               )
-            timeoutInMinutes: 30
+            # ESRP waits for scanning and release completion, which can take hours.
+            ${{ if eq(parameters.UseEsrpForWinGet, true) }}:
+              timeoutInMinutes: 300
+            ${{ else }}:
+              timeoutInMinutes: 30
+            variables:
+              WinGetPublishOwnersEffective: $[ stageDependencies.PrepareArtifacts.PrepareJob.outputs['ValidateWinGetContacts.owners'] ]
+              WinGetPublishApproversEffective: $[ stageDependencies.PrepareArtifacts.PrepareJob.outputs['ValidateWinGetContacts.approvers'] ]
             pool:
               name: NetCore1ESPool-Internal
               image: windows.vs2026preview.scout.amd64
@@ -2342,9 +2379,8 @@ extends:
             templateContext:
               type: releaseJob
               isProduction: true
-              # Neither wingetcreate nor ESRP dry-run preparation uses MicroBuild
-              # publishing. Disable its authorization plugin to avoid an
-              # unnecessary authentication failure against the default feed.
+              # The direct ESRP task authenticates through its service connection;
+              # neither path needs the MicroBuild publishing plugin.
               mb:
                 publish:
                   enabled: false
@@ -2359,11 +2395,14 @@ extends:
                     manifestArtifactPath: $(Pipeline.Workspace)/winget/winget-manifests-stable
                     packageIdentifier: Microsoft.Aspire
                     dryRun: ${{ parameters.DryRun }}
-              - ${{ if eq(parameters.UseEsrpForWinGet, true) }}:
+              - ${{ if and(eq(parameters.UseEsrpForWinGet, true), eq(parameters.SkipWinGetPublish, false), eq(parameters.IsPrerelease, false)) }}:
                 - template: /eng/pipelines/templates/publish-winget-esrp.yml@self
                   parameters:
                     manifestArtifactPath: $(Pipeline.Workspace)/winget/winget-manifests-stable
                     packageIdentifier: Microsoft.Aspire
+                    dryRun: ${{ parameters.DryRun }}
+                    owners: $(WinGetPublishOwnersEffective)
+                    approvers: $(WinGetPublishApproversEffective)
 
       # ===== STAGE 3: GITHUB TASKS =====
       # Three responsibilities, all running as (or against) the aspire-repo-bot

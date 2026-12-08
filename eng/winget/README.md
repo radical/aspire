@@ -2,7 +2,7 @@
 
 ## Overview
 
-Aspire CLI is distributed via [WinGet](https://learn.microsoft.com/windows/package-manager/) for Windows (x64, arm64). Manifest PRs are submitted to the upstream [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) repository using [wingetcreate](https://github.com/microsoft/winget-create).
+Aspire CLI is distributed via [WinGet](https://learn.microsoft.com/windows/package-manager/) for Windows (x64, arm64). Manifest PRs are submitted to the upstream [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) repository using [wingetcreate](https://github.com/microsoft/winget-create) by default, or ESRP when selected in the release pipeline.
 
 ### Install commands
 
@@ -33,6 +33,7 @@ Each manifest set contains three YAML files following the [WinGet manifest schem
 |--------------------------------------------------------|-------------------------------------------------|
 | `eng/pipelines/templates/prepare-winget-manifest.yml` | Generates, validates, and tests the manifests   |
 | `eng/pipelines/templates/publish-winget.yml`           | Submits the manifests via `wingetcreate submit` |
+| `eng/pipelines/templates/publish-winget-esrp.yml`      | Submits stable manifests through ESRP when selected |
 
 ## Supported Platforms
 
@@ -54,7 +55,7 @@ Where arch is `x64` or `arm64`.
 | `azure-pipelines.yml` (prepare stage) | Stable or prerelease manifests (artifacts only) | —                     |
 | `release-publish-nuget.yml` (release) | —                                               | Stable manifests only |
 
-Publishing submits a PR to `microsoft/winget-pkgs` using `wingetcreate submit`.
+Default publishing submits a PR to `microsoft/winget-pkgs` using `wingetcreate submit`.
 The Azure DevOps prepare stage installs the .NET 10 runtime, downloads the
 latest standalone `wingetcreate`, and runs `wingetcreate info`. WinGet tool
 invocations opt into major runtime roll-forward because the upstream executable
@@ -62,15 +63,17 @@ still targets .NET 9. This
 side-effect-free smoke catches runtime compatibility changes before the release
 pipeline attempts a public submission; it does not exercise credentials or
 submission. The release WinGet job repeats the startup check whenever the
-`wingetcreate` path is selected, including dry-run builds. The ESRP preparation
+`wingetcreate` path is selected, including dry-run builds. The ESRP
 path does not run that check, and the normal submission step runs only for
 non-dry-run builds.
 
-An experimental `UseEsrpForWinGet` option selects an independent preparation
-template when `DryRun=true`; it does not invoke ESRP or submit a PR. The
-existing `wingetcreate` path remains the default. See the
-[release process](../../docs/release-process.md#winget-esrp-preparation) for
-the remaining ESRP prerequisites.
+`UseEsrpForWinGet=true` selects ESRP submission instead of `wingetcreate`,
+reusing npm's shared service connection and registration. It supports live
+publishing; `DryRun=true` stages manifests without invoking ESRP. The ESRP
+flow retains the original installer URLs and waits for release completion.
+The existing `wingetcreate` path remains the default. See the
+[release process](../../docs/release-process.md#winget-esrp-publishing) for
+contact configuration, first-run authorization checks, and recovery.
 
 ## Validation model
 
