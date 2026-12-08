@@ -61,8 +61,8 @@ jobs:
           if [[ "$CALLER_WORKFLOW_REF" != 'radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/sql-emulator-restart-diagnosis' ||
                 "$CALLER_OS" != ubuntu-latest || "$CALLER_PROJECT" != Hosting.Azure ||
                 "$CALLER_FILTER" != '--filter-not-trait quarantined=true --filter-not-trait outerloop=true' ||
-                "$CALLER_ITERATIONS" != 1 || "$RUNNER_INDEX" != 1 ]]; then
-            echo '::error::SQL diagnosis requires the exact workflow, runner, ordinary suite filters, and single iteration.'
+                "$CALLER_ITERATIONS" != 1 || ! "$RUNNER_INDEX" =~ ^([1-9]|1[0-9]|20)$ ]]; then
+            echo '::error::SQL diagnosis requires the exact workflow, runner index 1..20, ordinary suite filters, and single iteration.'
             exit 1
           fi
 
@@ -735,8 +735,9 @@ jobs:
             echo '::error::The diagnostic upload did not return a positive artifact ID.'
             exit 1
           fi
+          expected_result=$(printf 'runner_index=%s\nclassification=passed\nsuite_status=passed' "$RUNNER_INDEX")
           if [[ ! -s "$EVIDENCE/runner-result.txt" ||
-                $(< "$EVIDENCE/runner-result.txt") != $'runner_index=1\nclassification=passed\nsuite_status=passed' ]] ||
+                $(< "$EVIDENCE/runner-result.txt") != "$expected_result" ]] ||
               ! jq -e --arg exact "$TEST_NAME" '.testName == $exact and .outcome == "Passed" and
                 .suite.rows > 2000 and .suite.exactTarget == 1 and .suite.status == "passed"' \
                 "$EVIDENCE/attempt-1/sql-restart-trx-result.json" > /dev/null; then

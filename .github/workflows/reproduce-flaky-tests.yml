@@ -71,7 +71,7 @@ jobs:
           TEST_PROJECT=Hosting.Azure
           TEST_FILTER=--filter-not-trait quarantined=true --filter-not-trait outerloop=true
           TARGET_OSES=ubuntu-latest
-          RUNNERS_PER_OS=1
+          RUNNERS_PER_OS=20
           ITERATIONS_PER_RUNNER=1
           EOF
 
@@ -159,7 +159,7 @@ jobs:
 
   sql_full_suite:
     # Dedicated manual fork diagnostic; no upstream PR test-selection route.
-    name: "SQL restart under original Hosting.Azure suite load"
+    name: "SQL restart ${{ matrix.os }} #${{ matrix.index }} under original suite load"
     needs: setup
     if: >-
       ${{
@@ -171,10 +171,14 @@ jobs:
       }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     uses: ./.github/workflows/scratch-sql-emulator-restart.yml
     with:
-      runner-index: 1
-      runner-label: ubuntu-latest
+      runner-index: ${{ matrix.index }}
+      runner-label: ${{ matrix.os }}
       test-project: ${{ needs.setup.outputs.test_project }}
       test-filter: ${{ needs.setup.outputs.test_filter }}
       iterations: ${{ needs.setup.outputs.iterations }}
@@ -486,7 +490,7 @@ jobs:
         run: exit 1
 
   sql_results:
-    name: SQL restart full-suite result
+    name: SQL restart full-suite matrix results
     needs: [setup, sql_full_suite]
     if: >-
       ${{
@@ -499,7 +503,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Summarize the single full-suite diagnostic
+      - name: Summarize the 20 full-suite diagnoses
         shell: bash
         env:
           SETUP_RESULT: ${{ needs.setup.result }}
@@ -508,16 +512,19 @@ jobs:
           {
             echo '## SQL emulator restart diagnosis'
             echo
-            echo 'Planned: one ubuntu-latest Linux x64 runner × one original Hosting.Azure suite.'
+            echo 'Planned: 20 ubuntu-latest Linux x64 runners × one original Hosting.Azure suite each.'
+            echo 'Exactly 20 diagnoses, one iteration each; no additional canary runner.'
             echo
-            echo "| Setup | Full suite |"
+            echo "| Setup | Full-suite matrix |"
             echo "|-------|------------|"
             echo "| $SETUP_RESULT | $SUITE_RESULT |"
             echo
             echo 'Discovery and TRX must each contain over 2000 cases and exactly one target.'
-            echo 'Check `sql-restart-ubuntu-latest-1` for the SQL classification and separate suite outcome.'
+            echo 'Check `sql-restart-ubuntu-latest-1` through `sql-restart-ubuntu-latest-20`'
+            echo 'for each SQL classification and separate suite outcome.'
             echo 'Unrelated suite failures still fail the job, even when the SQL case passes.'
-            echo 'Cancelled jobs or missing artifacts are not passing observations.'
+            echo 'Matrix failure can mean a test failure, capture gap, or infrastructure/incomplete run.'
+            echo 'Cancelled jobs or missing artifacts are not passing observations; inspect each artifact.'
             echo 'An exact LSA result requires a failed exact test after the first INSERT,'
             echo 'verified pinned images, same named volume and first lifecycle, and the exact'
             echo 'flush and launch failures before replacement die (exit 1), with no preceding'
