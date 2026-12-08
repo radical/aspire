@@ -30,11 +30,14 @@ internal sealed partial class AspireCiWorkflowConventions : IGitHubWorkflowConve
 
     internal static bool HasOnlyDependencyFailures(JsonObject job)
     {
-        var failedSteps = (job["steps"] as JsonArray ?? [])
+        var steps = job["steps"] as JsonArray ?? [];
+        var failedSteps = steps
             .Where(step => Text(Field(step, "conclusion")) is "failure" or "cancelled" or "timed_out").ToArray();
 
-        // A dependency gate can fail alongside an independent download, summary, or cleanup failure.
+        // Runner loss can leave cleanup at {"status":"in_progress","conclusion":null}
+        // even though an earlier dependency gate has already failed.
         return Text(job["conclusion"]) == "failure" && failedSteps.Length > 0 &&
+            !steps.Any(step => Text(Field(step, "status")) == "in_progress") &&
             failedSteps.All(step => Text(Field(step, "conclusion")) == "failure" &&
                 Text(Field(step, "name")) == "Fail if any dependency failed");
     }

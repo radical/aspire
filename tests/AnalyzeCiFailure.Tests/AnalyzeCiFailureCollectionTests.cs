@@ -15,6 +15,38 @@ namespace Infrastructure.Tests;
 public sealed partial class AnalyzeCiFailureWorkflowTests
 {
     [Theory]
+    [InlineData("outerloop", "outerloop_tests")]
+    [InlineData("scheduled-quarantine", "quarantine_tests")]
+    [RequiresTools(["bash", "git"])]
+    public async Task ScheduledAggregatorsRetainRunnerLossDuringCleanup(string scenario, string prefix)
+    {
+        var jobs = JsonNode.Parse($$"""
+            [{"jobs":[{"id":77,"name":"{{prefix}} / Generate test runsheet","conclusion":"failure",
+              "steps":[{"name":"Generate test runsheet","status":"completed","conclusion":"failure"}]}]},
+             {"jobs":[{"id":79,"name":"{{prefix}} / Final Results","conclusion":"failure",
+              "check_run_url":"https://api.github.com/repos/microsoft/aspire/check-runs/89",
+              "steps":[
+                {"name":"Fail if any dependency failed","status":"completed","conclusion":"failure"},
+                {"name":"Post actions/checkout","status":"in_progress","conclusion":null}]}]}]
+            """)!.AsArray();
+
+        var result = await RunCollectionAsync(scenario, useWorkflowAdapter: true, jobs: jobs);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        var bundle = AnalyzeCiFailure.TransientJson.Read<AnalyzeCiFailure.EvidenceBundle>(
+            await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "evidence.json")));
+        Assert.Equal([77L, 79L], bundle.Jobs.Select(job => job.Id));
+        Assert.Equal(AnalyzeCiFailure.WorkflowRunEvidenceCollector.RunnerLostAnnotation,
+            bundle.Jobs.Single(job => job.Id == 79).RunnerFailure);
+        Assert.Equal(AnalyzeCiFailure.EvidenceState.NotApplicable, bundle.TestEvidence.State);
+        Assert.Empty(bundle.TestEvidence.Failures);
+        Assert.Contains("Other test failure", await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "diagnostics/job-79.log")));
+        var outputs = await File.ReadAllLinesAsync(Path.Combine(_workspace.Path, "workflow-output"));
+        Assert.Contains("has_work=true", outputs);
+        Assert.Contains("analysis_ready=true", outputs);
+    }
+
+    [Theory]
     [InlineData("outerloop", "Run actions/download-artifact", false)]
     [InlineData("outerloop", "Generate test results summary", false)]
     [InlineData("outerloop", "Check summary generation failed", false)]
@@ -1139,6 +1171,7 @@ public sealed partial class AnalyzeCiFailureWorkflowTests
                 if [ "${LOG_FAILURE:-false}" = true ]; then printf '%s\n' 'fetch failed: token=collector-secret' >&2; exit 23; fi
                 ;;
               *"actions/jobs/79/logs"*) printf '%s\n' 'Other test failure' ;;
+              *"check-runs/89/annotations"*) printf '%s' '[[{"message":"The hosted runner lost communication with the server."}]]' ;;
               *"check-runs/88/annotations"*)
                 case "$PR_SCENARIO" in
                   runner-missing-diagnostics) printf '%s\n' 'injected annotations lookup failure' >&2; exit 23 ;;
