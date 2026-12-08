@@ -5,12 +5,18 @@ name: Scratch Azure SQL emulator restart diagnosis
 # overlaid. Discovery and TRX coverage gates prevent an isolated/empty run qualifying.
 # Only allowlisted projections leave the runner; build, suite console, TRX and DCP
 # files stay private. Unrelated failures fail the job without erasing SQL evidence.
+# Controlled sql-lsa-ab-v1: 160 baseline / 80 retry, every third index treated.
+# CANDIDATE_SQL_BLOB pins the validated test overlay.
+# Both arms use those identical bytes; only ASPIRE_SQL_LSA_WORKAROUND opts in.
 on:
   workflow_call:
     inputs:
       runner-index:
         required: true
         type: number
+      diagnostic-arm:
+        required: true
+        type: string
       runner-label:
         required: true
         type: string
@@ -48,6 +54,10 @@ jobs:
       PLAYWRIGHT_INSTALLED: "false"
       TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: netaspireci.azurecr.io
       RUNNER_INDEX: ${{ inputs.runner-index }}
+      DIAGNOSTIC_ARM: ${{ inputs.diagnostic-arm }}
+      DIAGNOSTIC_VERSION: sql-lsa-ab-v1
+      CANDIDATE_SQL_BLOB: a8996127fb53c226392c776779dd2c2cfd9be0d6
+      WORKFLOW_CHECKOUT_SHA: ${{ github.sha }}
     steps:
       - name: Validate exact SQL reproduction configuration
         shell: bash
@@ -61,8 +71,14 @@ jobs:
           if [[ "$CALLER_WORKFLOW_REF" != 'radical/aspire/.github/workflows/reproduce-flaky-tests.yml@refs/heads/sql-emulator-restart-diagnosis' ||
                 "$CALLER_OS" != ubuntu-latest || "$CALLER_PROJECT" != Hosting.Azure ||
                 "$CALLER_FILTER" != '--filter-not-trait quarantined=true --filter-not-trait outerloop=true' ||
-                "$CALLER_ITERATIONS" != 1 || ! "$RUNNER_INDEX" =~ ^([1-9]|1[0-9]|20)$ ]]; then
-            echo '::error::SQL diagnosis requires the exact workflow, runner index 1..20, ordinary suite filters, and single iteration.'
+                "$CALLER_ITERATIONS" != 1 || ! "$RUNNER_INDEX" =~ ^([1-9][0-9]?|1[0-9]{2}|2[0-3][0-9]|240)$ ]]; then
+            echo '::error::SQL diagnosis requires the exact workflow, index 1..240, ordinary suite filters, and single iteration.'
+            exit 1
+          fi
+          expected_arm=baseline
+          if (( RUNNER_INDEX % 3 == 0 )); then expected_arm=retry; fi
+          if [[ "$DIAGNOSTIC_ARM" != "$expected_arm" ]]; then
+            echo '::error::SQL diagnosis arm must match the fixed every-third-index treatment assignment.'
             exit 1
           fi
 
@@ -71,7 +87,13 @@ jobs:
         run: |
           EVIDENCE="$RUNNER_TEMP/sql-restart/evidence"
           mkdir -p "$EVIDENCE" "$RUNNER_TEMP/sql-restart/work"
-          printf 'runner_index=%s\nclassification=infrastructure-failure\nsuite_status=not-run\n' "$RUNNER_INDEX" > "$EVIDENCE/runner-result.txt"
+          workaround=0
+          if [[ "$DIAGNOSTIC_ARM" == retry ]]; then workaround=1; fi
+          printf 'ASPIRE_SQL_LSA_WORKAROUND=%s\n' "$workaround" >> "$GITHUB_ENV"
+          printf 'runner_index=%s\nclassification=infrastructure-failure\nsuite_status=not-run\narm=%s\nversion=%s\n' \
+            "$RUNNER_INDEX" "$DIAGNOSTIC_ARM" "$DIAGNOSTIC_VERSION" > "$EVIDENCE/runner-result.txt"
+          printf 'version=%s\narm=%s\nworkaround=%s\nplanned_baseline=160\nplanned_retry=80\nplanned_total=240\nretention_days=7\n' \
+            "$DIAGNOSTIC_VERSION" "$DIAGNOSTIC_ARM" "$workaround" > "$EVIDENCE/experiment.txt"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,8 +105,15 @@ jobs:
         run: |
           source=tests/Aspire.Hosting.Azure.Tests/AzureSqlExtensionsTests.cs
           # Git blob identities pin the reviewed bytes, not just the file's location.
-          test "$(git --no-pager hash-object "$source")" = 891c5b62613257a5319ff0cde34ab6808f0cee93
+          if [[ ! "$CANDIDATE_SQL_BLOB" =~ ^[a-f0-9]{40}$ || ! "$WORKFLOW_CHECKOUT_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo '::error::Bind the validated candidate SQL Git blob before dispatch.'
+            exit 1
+          fi
+          test "$(git --no-pager rev-parse HEAD)" = "$WORKFLOW_CHECKOUT_SHA"
+          test "$(git --no-pager hash-object "$source")" = "$CANDIDATE_SQL_BLOB"
           cp "$source" "$RUNNER_TEMP/sql-restart/work/AzureSqlExtensionsTests.cs"
+          printf 'overlay_source_commit=%s\noverlay_blob=%s\n' "$WORKFLOW_CHECKOUT_SHA" "$CANDIDATE_SQL_BLOB" \
+            > "$RUNNER_TEMP/sql-restart/evidence/source.txt"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,14 +128,12 @@ jobs:
           test "$(git --no-pager rev-parse HEAD)" = 288558ef5843661e2f58c6033bc9a8a756622c32
           test "$(git --no-pager hash-object "$source")" = 765576b61e4c0e6c22e5071d513150230a936c7c
           cp "$RUNNER_TEMP/sql-restart/work/AzureSqlExtensionsTests.cs" "$source"
-          test "$(git --no-pager hash-object "$source")" = 891c5b62613257a5319ff0cde34ab6808f0cee93
+          test "$(git --no-pager hash-object "$source")" = "$CANDIDATE_SQL_BLOB"
           test "$(git --no-pager diff --name-only)" = "$source"
-          cat > "$RUNNER_TEMP/sql-restart/evidence/source.txt" <<'EOF'
+          cat >> "$RUNNER_TEMP/sql-restart/evidence/source.txt" <<'EOF'
           original_commit=288558ef5843661e2f58c6033bc9a8a756622c32
           overlay_path=tests/Aspire.Hosting.Azure.Tests/AzureSqlExtensionsTests.cs
           original_blob=765576b61e4c0e6c22e5071d513150230a936c7c
-          overlay_blob=891c5b62613257a5319ff0cde34ab6808f0cee93
-          overlay_source_commit=c841a8b340c92ef69f9b6b6f260b0a3ad8625558
           EOF
 
       - name: Verify native Docker and build the selected test project
@@ -186,6 +213,16 @@ jobs:
           import xml.etree.ElementTree as ET
 
           test_name = os.environ["TEST_NAME"]
+          runner_index = int(os.environ["RUNNER_INDEX"])
+          arm = os.environ["DIAGNOSTIC_ARM"]
+          version = "sql-lsa-ab-v1"
+          arm_valid = (
+              1 <= runner_index <= 240
+              and arm == ("retry" if runner_index % 3 == 0 else "baseline")
+              and os.environ.get("DIAGNOSTIC_VERSION") == version
+              and os.environ.get("ASPIRE_SQL_LSA_WORKAROUND") == ("1" if arm == "retry" else "0")
+          )
+          container_limit = 3 if arm == "retry" else 2
           # Existing public fixture password; match literal, URL, JSON and XML spellings.
           fixture_password = "Test-Passw0rd!"
           def escaped_char(char):
@@ -206,11 +243,12 @@ jobs:
           # docker logs --timestamps prefixes RFC3339Nano UTC (e.g. 2026-12-06T19:55:19.827376900Z).
           log_timestamp = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z ")
           shutdown = b"RecoveryUnit::Shutdown. IsOnline: 0"
-          lsa_failure = b"Failed to flush deferred LSA registry changes; status=0xc0000001"
-          lsa_launch_failure = "Failed to launch LSA; status=0xc0000001"
+          lsa_failure = "** ERROR: Failed to flush deferred LSA registry changes; status=0xc0000001"
+          lsa_launch_failure = "** ERROR: Failed to launch LSA; status=0xc0000001"
           sql_ready = "SQL Server is now ready for client connections"
           write_marker = "First container inserted sentinel: survives-recreation"
           read_marker = "Replacement container read sentinel: survives-recreation"
+          retry_marker = "Retrying SQL emulator replacement once after LSA startup failure (exit 1)."
           ansi = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])")
           sensitive = re.compile(
               r"connection[\s_-]*string|://[^\s/]+@|\bBearer\s+\S+|"
@@ -325,7 +363,7 @@ jobs:
                       events.append(record)
                       if container not in ids:
                           ids.append(container)
-                      if action == "start" and container not in clients and ids.index(container) < 2:
+                      if action == "start" and container not in clients and ids.index(container) < container_limit:
                           followers = clients.setdefault(container, {})
                           commands = {
                               "logs": ["docker", "logs", "--follow", "--timestamps", container],
@@ -336,7 +374,7 @@ jobs:
                                   followers[kind] = arm_client(args, raw / f"{container}.{kind}")
                               except OSError as error:
                                   gaps.append(f"{kind}-launch:{container}: {error.strerror} (errno {error.errno})")
-                      if action == "destroy" and len({e["id"] for e in events if e["action"] == "destroy"}) >= 2:
+                      if action == "destroy" and len({e["id"] for e in events if e["action"] == "destroy"}) >= container_limit:
                           drained.set()
               except (OSError, TypeError, ValueError, KeyError):
                   gaps.append("docker-event-read")
@@ -421,32 +459,40 @@ jobs:
                       with path.open("rb") as log:
                           for line in log:
                               text = safe_line(line)
-                              match = log_timestamp.match(text.encode())
+                              match = log_timestamp.match(line)
                               if match:
                                   whole = dt.datetime.fromisoformat(match[1].decode() + "+00:00")
                                   timestamp = int(whole.timestamp()) * 10**9 + int((match[2] or b"").ljust(9, b"0"))
-                                  yield timestamp, text[:1000]
+                                  # Retention filtering must not hide a readiness veto.
+                                  # Invalid UTF-8 cannot match an exact LSA payload, but
+                                  # an otherwise readable readiness substring still vetoes.
+                                  payload = line[match.end():].decode("utf-8", errors="replace").rstrip("\r\n")
+                                  yield timestamp, text[:1000], payload
 
           def save_sql_logs(raw, out, role, container, start, term, end, notes, gaps, complete):
               logs = deque(maxlen=300)
               observed, minicp, lsa, launch, ready = (deque(maxlen=20) for _ in range(5))
               count = 0
               try:
-                  for stamp, text in docker_log_lines(raw, container):
-                      logs.append((stamp, text))
+                  for stamp, text, payload in docker_log_lines(raw, container):
+                      if text:
+                          logs.append((stamp, text))
                       count += 1
                       if role == "first" and term is not None and end is not None and term < stamp <= end:
                           if shutdown.decode() in text:
                               observed.append((stamp, text))
-                      elif role == "replacement":
+                      elif role in {"replacement", "retry"}:
                           if "minicp" in text.lower():
                               minicp.append((stamp, text))
-                          if sql_ready in text:
+                          # Retention is sanitized, but classification compares the original
+                          # complete payload after its validated timestamp. Readiness is a
+                          # conservative substring veto, matching the fixture's policy.
+                          if sql_ready in payload:
                               ready.append((stamp, text))
                           if start is not None and end is not None and start <= stamp < end:
-                              if lsa_failure.decode() in text:
+                              if payload == lsa_failure:
                                   lsa.append((stamp, text))
-                              if lsa_launch_failure in text:
+                              if payload == lsa_launch_failure:
                                   launch.append((stamp, text))
               except (OSError, ValueError):
                   gaps.append(f"{role}-log-read")
@@ -459,12 +505,12 @@ jobs:
                   notes.append(f"first_engine_marker_after_sigterm_before_die={marker_count}")
                   put(out, "first-post-sigterm-engine.log", "".join(text + "\n" for _, text in sorted(observed)))
               else:
-                  notes.append(f"replacement_minicp_lines={len(minicp)}")
-                  notes.append(f"replacement_exact_lsa_failure_lines={len(lsa)}")
-                  notes.append(f"replacement_exact_lsa_launch_failure_lines={len(launch)}")
-                  notes.append(f"replacement_sql_ready_lines={len(ready)}")
-                  put(out, "replacement-minicp.log", "".join(text + "\n" for _, text in sorted(minicp)))
-                  put(out, "replacement-lsa.log", "".join(text + "\n" for _, text in sorted([*lsa, *launch])))
+                  notes.append(f"{role}_minicp_lines={len(minicp)}")
+                  notes.append(f"{role}_exact_lsa_failure_lines={len(lsa)}")
+                  notes.append(f"{role}_exact_lsa_launch_failure_lines={len(launch)}")
+                  notes.append(f"{role}_sql_ready_lines={len(ready)}")
+                  put(out, f"{role}-minicp.log", "".join(text + "\n" for _, text in sorted(minicp)))
+                  put(out, f"{role}-lsa.log", "".join(text + "\n" for _, text in sorted([*lsa, *launch])))
               return bool(lsa and launch and min(stamp for stamp, _ in lsa) <= min(stamp for stamp, _ in launch)
                           and not ready)
 
@@ -498,14 +544,16 @@ jobs:
               notes.extend([f"{role}_observed_signals={json.dumps(signals)}", f"{role}_die_exit_code={exit_code}"])
               if role == "first":
                   notes.append(f"first_sigterm_observed={term is not None}")
+                  if term is None:
+                      gaps.append("first-stop-sigterm-not-observed")
               lsa_signature = save_sql_logs(raw, out, role, container, start, term, end, notes, gaps,
                                            statuses.get((container, "logs")) == "0")
               killed_before_die = end is None or any(e["action"] in {"kill", "oom"} and e["timeNano"] <= end
                                                      for e in lifecycle)
               self_exit_signature = lsa_signature and exit_code == "1" and not killed_before_die
-              if role == "replacement":
-                  notes.append(f"replacement_kill_or_oom_before_die={killed_before_die}")
-                  notes.append(f"replacement_lsa_self_exit_signature={self_exit_signature}")
+              if role in {"replacement", "retry"}:
+                  notes.append(f"{role}_kill_or_oom_before_die={killed_before_die}")
+                  notes.append(f"{role}_lsa_self_exit_signature={self_exit_signature}")
               return mount, self_exit_signature
 
           def event_time(lifecycle, action):
@@ -518,23 +566,20 @@ jobs:
               return next((e["timeNano"] for e in lifecycle if e.get("signal") in {"15", "SIGTERM"}
                            and start <= e["timeNano"] <= end), None)
 
-          def verify_replacement_order(events, ids, notes, gaps):
-              if len(ids) < 2:
-                  return
-              first, replacement = ([e for e in events if e["id"] == container] for container in ids[:2])
-              die, destroy = (event_time(first, action) for action in ("die", "destroy"))
-              create, start = (event_time(replacement, action) for action in ("create", "start"))
+          def verify_fresh_container_order(events, earlier, later, earlier_role, later_role, notes, gaps):
+              previous, following = ([e for e in events if e["id"] == container] for container in (earlier, later))
+              die, destroy = (event_time(previous, action) for action in ("die", "destroy"))
+              create, start = (event_time(following, action) for action in ("create", "start"))
 
               def separation(earlier, later):
                   return later - earlier if earlier is not None and later is not None else "unknown"
 
-              notes.extend([f"first_die_to_replacement_start_ns={separation(die, start)}",
-                            f"first_destroy_to_replacement_create_ns={separation(destroy, create)}"])
-              if die is not None and start is not None and die >= start:
-                  gaps.append("replacement-started-before-first-die-or-tied")
-              if all(event_time(lifecycle, action) is not None for lifecycle in (first, replacement)
-                     for action in ("create", "start", "die", "destroy")) and first_stop_term(first) is None:
-                  gaps.append("first-stop-sigterm-not-observed")
+              notes.extend([f"{earlier_role}_die_to_{later_role}_start_ns={separation(die, start)}",
+                            f"{earlier_role}_destroy_to_{later_role}_create_ns={separation(destroy, create)}"])
+              if die is None or start is None or die >= start:
+                  gaps.append(f"{later_role}-start-not-after-{earlier_role}-die")
+              if destroy is None or create is None or destroy >= create:
+                  gaps.append(f"{later_role}-create-not-after-{earlier_role}-destroy")
 
           def save_trx(raw, out, notes, gaps):
               path = raw / "sql-restart.trx"
@@ -582,9 +627,11 @@ jobs:
               outcome = row.get("outcome")
               if outcome not in outcomes:
                   outcome = "Unknown"
-              stdout = {line.strip() for line in row.findtext("./{*}Output/{*}StdOut", default="").splitlines()}
+              stdout_lines = [line.strip() for line in row.findtext("./{*}Output/{*}StdOut", default="").splitlines()]
+              stdout = set(stdout_lines)
               result = {"testName": test_name, "outcome": outcome, "suite": suite,
                         "fixtureMarkers": [marker for marker in (write_marker, read_marker) if marker in stdout],
+                        "retryMarkerCount": stdout_lines.count(retry_marker),
                         "replacementReadObserved": any(line.startswith("Replacement container read sentinel:") for line in stdout)}
               timing_patterns = {
                   "duration": r"(?:\d+\.)?\d\d:\d\d:\d\d(?:\.\d{1,9})?",
@@ -619,6 +666,24 @@ jobs:
               out.mkdir(parents=True)
               raw.mkdir(parents=True)
               events, ids, clients, gaps = [], [], {}, []
+              diagnosis = {
+                  "version": version, "arm": arm, "runnerIndex": runner_index,
+                  "workaround": 1 if arm == "retry" else 0,
+                  "plannedBaseline": 160, "plannedRetry": 80, "retentionDays": 7,
+                  "pinnedImageDigest": digest, "containerCount": 0, "retryMarkerCount": 0,
+                  "pairedEvidenceVerified": False, "qualifiedPairedExposure": False,
+                  "observedReplacementLsaSelfExit": False, "exactLsaTrigger": False,
+              }
+
+              def finish(classification, suite_status, notes):
+                  diagnosis.update(classification=classification, suiteStatus=suite_status, captureGaps=gaps)
+                  put(out, "diagnosis.json", json.dumps(diagnosis, indent=2) + "\n")
+                  put(out, "result.txt", "\n".join(notes + [f"capture_gap={gap}" for gap in gaps]) + "\n")
+                  return classification, suite_status
+
+              if not arm_valid:
+                  gaps.append("arm-version-or-workaround-env-invalid")
+                  return finish("capture-gap", "unknown", [])
               closing, drained = threading.Event(), threading.Event()
               # The timestamped replay closes the race before the CLI subscribes, without delaying the test.
               seconds, nanos = divmod(time.time_ns(), 10**9)
@@ -631,8 +696,8 @@ jobs:
                           stdout=sp.PIPE, stderr=error,
                       )
               except OSError as error:
-                  put(out, "result.txt", f"capture_gap=docker-event-launch: docker events: {error.strerror} (errno {error.errno})\n")
-                  return "capture-gap", "unknown"
+                  gaps.append(f"docker-event-launch: docker events: {error.strerror} (errno {error.errno})")
+                  return finish("capture-gap", "unknown", [])
               with stream.stdout:
                   reader = threading.Thread(
                       target=capture_events, args=(stream.stdout, closing, drained, raw, events, ids, clients, gaps),
@@ -652,10 +717,10 @@ jobs:
               put(out, "docker-events.jsonl", "".join(json.dumps(e) + "\n" for e in events))
               save_diagnostics(raw, out, "docker-events", ("stderr",), "docker-events-diagnostics.txt")
               notes = [f"mtp_exit={test_exit}"]
-              if len(ids) != 2:
-                  gaps.append(f"expected-two-container-ids:observed={len(ids)}")
+              if len(ids) < 2:
+                  gaps.append(f"missing-original-pair:observed={len(ids)}")
               containers = [save_container(raw, out, role, container, events, statuses, notes, gaps)
-                            for role, container in zip(("first", "replacement"), ids)]
+                            for role, container in zip(("first", "replacement"), ids[:2])]
               replacement_self_exit = False
               if len(containers) == 2:
                   (first_identity, _), (replacement_identity, replacement_self_exit) = containers
@@ -664,8 +729,22 @@ jobs:
                           gaps.append("container-image-ids-differ")
                       if first_identity[1] != replacement_identity[1]:
                           gaps.append("data-mount-not-reused")
-              verify_replacement_order(events, ids, notes, gaps)
+                  verify_fresh_container_order(events, ids[0], ids[1], "first", "replacement", notes, gaps)
+              # Keep the original pair's observed evidence separate from retry protocol
+              # validity; an invalid third lifecycle must not erase the triggering logs.
+              pair_verified = len(containers) == 2 and not gaps
+              retry_self_exit = False
+              if len(ids) >= 3:
+                  retry_identity, retry_self_exit = save_container(raw, out, "retry", ids[2], events, statuses, notes, gaps)
+                  first_identity = containers[0][0]
+                  if first_identity is not None and retry_identity is not None and first_identity != retry_identity:
+                      gaps.append("retry-image-or-data-mount-not-reused")
+                  verify_fresh_container_order(events, ids[1], ids[2], "replacement", "retry", notes, gaps)
+              if len(ids) not in {2, 3} or len(ids) > container_limit:
+                  gaps.append(f"container-count-outside-arm-contract:observed={len(ids)}")
+              before_trx = len(gaps)
               result = save_trx(raw, out, notes, gaps)
+              trx_valid = result is not None and len(gaps) == before_trx
               outcome = result["outcome"] if result else None
               suite_status = result["suite"]["status"] if result else "unknown"
               # Native MTP 0/2 mean completed success/test failure. dotnet.sh preserves
@@ -683,33 +762,58 @@ jobs:
                       gaps.append("suite-trx-and-mtp-exit-disagree")
                   if test_exit != expected_exit or not result["suite"]["completedSummary"]:
                       suite_status = "incomplete"
+              pair_exposure = (
+                  pair_verified and trx_valid and suite_status in {"passed", "failed"}
+                  and write_marker in result["fixtureMarkers"]
+              )
+              trigger = pair_exposure and replacement_self_exit
+              marker_count = result["retryMarkerCount"] if result else 0
+              retry_asserted = marker_count == 1
+              # The fixture's unchanged read sentinel can now belong to the third
+              # container. Only the exact once-only marker plus the verified original
+              # failure and fresh third lifecycle can turn that read into recovery.
+              if marker_count > 1:
+                  gaps.append("retry-marker-not-once")
+              if arm == "baseline" and marker_count:
+                  gaps.append("baseline-asserted-retry")
+              if retry_asserted and (arm != "retry" or not trigger or len(ids) != 3):
+                  gaps.append("asserted-retry-without-exact-trigger-and-third-lifecycle")
+              if len(ids) == 3 and not (arm == "retry" and retry_asserted):
+                  gaps.append("third-container-without-authorized-retry-marker")
+              if trigger and result["replacementReadObserved"] and not retry_asserted:
+                  gaps.append("failed-original-replacement-claimed-read-without-retry")
+              if retry_asserted and outcome == "Passed" and retry_self_exit:
+                  gaps.append("passed-retry-contradicts-retry-lsa-self-exit")
+              diagnosis.update(
+                  containerCount=len(ids), retryMarkerCount=marker_count,
+                  pairedEvidenceVerified=pair_verified, qualifiedPairedExposure=pair_exposure and not gaps,
+                  observedReplacementLsaSelfExit=replacement_self_exit, exactLsaTrigger=trigger,
+              )
               if gaps:
                   classification = "capture-gap"
+              elif retry_asserted:
+                  classification = "exact-lsa-recovered" if outcome == "Passed" else "exact-lsa-retry-failed"
+              elif trigger:
+                  classification = "exact-lsa-not-retried" if arm == "retry" else "exact-lsa-failure"
               elif outcome == "Passed":
                   classification = "passed"
-              # A readiness error by itself is not this signature. The first INSERT must
-              # have succeeded, and LSA must be logged by the verified replacement.
-              elif (outcome == "Failed" and replacement_self_exit and result["fixtureMarkers"] == [write_marker]
-                    and not result["replacementReadObserved"]):
-                  classification = "exact-lsa-failure"
               else:
                   classification = "other-test-failure"
-              if classification != "passed":
+              if classification not in {"passed", "exact-lsa-recovered"}:
                   save_diagnostics(raw, out, "test", ("stdout", "stderr"), "test-diagnostics.txt")
-              put(out, "result.txt", "\n".join(notes + [f"capture_gap={gap}" for gap in gaps]) + "\n")
-              return classification, suite_status
+              return finish(classification, suite_status, notes)
 
           evidence = pathlib.Path(os.environ["EVIDENCE"])
-          runner_index = int(os.environ["RUNNER_INDEX"])
           def write_runner_result(classification, suite_status):
               put(evidence, "runner-result.txt",
-                  f"runner_index={runner_index}\nclassification={classification}\nsuite_status={suite_status}\n")
+                  f"runner_index={runner_index}\nclassification={classification}\nsuite_status={suite_status}\n"
+                  f"arm={arm}\nversion={version}\n")
 
           write_runner_result("capture-gap", "unknown")
           classification, suite_status = attempt()
           write_runner_result(classification, suite_status)
           print(f"SQL restart: {classification}; full suite: {suite_status}; see diagnostic artifact.", flush=True)
-          if classification != "passed" or suite_status != "passed":
+          if classification not in {"passed", "exact-lsa-recovered"} or suite_status != "passed":
               raise SystemExit(1)
           PY
 
@@ -719,7 +823,7 @@ jobs:
         timeout-minutes: 4
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sql-restart-ubuntu-latest-${{ inputs.runner-index }}
+          name: sql-restart-${{ inputs.diagnostic-arm }}-ubuntu-latest-${{ inputs.runner-index }}
           path: ${{ runner.temp }}/sql-restart/evidence
           if-no-files-found: error
           retention-days: 7
@@ -735,7 +839,22 @@ jobs:
             echo '::error::The diagnostic upload did not return a positive artifact ID.'
             exit 1
           fi
-          expected_result=$(printf 'runner_index=%s\nclassification=passed\nsuite_status=passed' "$RUNNER_INDEX")
+          if ! jq -e --arg arm "$DIAGNOSTIC_ARM" --arg version "$DIAGNOSTIC_VERSION" \
+              --argjson index "$RUNNER_INDEX" '
+                .arm == $arm and .version == $version and .runnerIndex == $index and
+                .suiteStatus == "passed" and .qualifiedPairedExposure == true and
+                (if .classification == "exact-lsa-recovered" then
+                  .arm == "retry" and .exactLsaTrigger == true and .retryMarkerCount == 1 and .containerCount == 3
+                else
+                  .classification == "passed" and .exactLsaTrigger == false and
+                  .retryMarkerCount == 0 and .containerCount == 2
+                end)' "$EVIDENCE/attempt-1/diagnosis.json" > /dev/null; then
+            echo '::error::The diagnostic artifact is missing qualified passing/recovery evidence.'
+            exit 1
+          fi
+          classification=$(jq -r '.classification' "$EVIDENCE/attempt-1/diagnosis.json")
+          expected_result=$(printf 'runner_index=%s\nclassification=%s\nsuite_status=passed\narm=%s\nversion=%s' \
+            "$RUNNER_INDEX" "$classification" "$DIAGNOSTIC_ARM" "$DIAGNOSTIC_VERSION")
           if [[ ! -s "$EVIDENCE/runner-result.txt" ||
                 $(< "$EVIDENCE/runner-result.txt") != "$expected_result" ]] ||
               ! jq -e --arg exact "$TEST_NAME" '.testName == $exact and .outcome == "Passed" and

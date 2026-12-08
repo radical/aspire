@@ -71,7 +71,7 @@ jobs:
           TEST_PROJECT=Hosting.Azure
           TEST_FILTER=--filter-not-trait quarantined=true --filter-not-trait outerloop=true
           TARGET_OSES=ubuntu-latest
-          RUNNERS_PER_OS=20
+          RUNNERS_PER_OS=240
           ITERATIONS_PER_RUNNER=1
           EOF
 
@@ -131,6 +131,12 @@ jobs:
         run: |
           IFS=',' read -ra OSES <<< "${{ env.TARGET_OSES }}"
           RUNNERS=${{ env.RUNNERS_PER_OS }}
+          if [[ "$GITHUB_REPOSITORY" == radical/aspire &&
+                ( "$TARGET_OSES" != ubuntu-latest || "$RUNNERS" != 240 ||
+                  "$ITERATIONS_PER_RUNNER" != 1 ) ]]; then
+            echo '::error::A/B diagnosis requires exactly 240 native Ubuntu suites, one iteration each.'
+            exit 1
+          fi
 
           ENTRIES=""
           TOTAL=0
@@ -138,7 +144,13 @@ jobs:
             os=$(echo "$os" | xargs)
             for i in $(seq 1 "$RUNNERS"); do
               if [ -n "$ENTRIES" ]; then ENTRIES="$ENTRIES,"; fi
-              ENTRIES="${ENTRIES}{\"os\":\"${os}\",\"index\":${i}}"
+              ARM_FIELD=""
+              if [[ "$GITHUB_REPOSITORY" == radical/aspire ]]; then
+                ARM=baseline
+                if (( i % 3 == 0 )); then ARM=retry; fi
+                ARM_FIELD=",\"arm\":\"$ARM\""
+              fi
+              ENTRIES="${ENTRIES}{\"os\":\"${os}\",\"index\":${i}${ARM_FIELD}}"
               TOTAL=$((TOTAL + 1))
             done
           done
@@ -159,7 +171,7 @@ jobs:
 
   sql_full_suite:
     # Dedicated manual fork diagnostic; no upstream PR test-selection route.
-    name: "SQL restart ${{ matrix.os }} #${{ matrix.index }} under original suite load"
+    name: "SQL restart ${{ matrix.arm }} ${{ matrix.os }} #${{ matrix.index }}"
     needs: setup
     if: >-
       ${{
@@ -178,6 +190,7 @@ jobs:
     uses: ./.github/workflows/scratch-sql-emulator-restart.yml
     with:
       runner-index: ${{ matrix.index }}
+      diagnostic-arm: ${{ matrix.arm }}
       runner-label: ${{ matrix.os }}
       test-project: ${{ needs.setup.outputs.test_project }}
       test-filter: ${{ needs.setup.outputs.test_filter }}
@@ -503,7 +516,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Summarize the 20 full-suite diagnoses
+      - name: Summarize the bounded full-suite A/B diagnoses
         shell: bash
         env:
           SETUP_RESULT: ${{ needs.setup.result }}
@@ -512,16 +525,24 @@ jobs:
           {
             echo '## SQL emulator restart diagnosis'
             echo
-            echo 'Planned: 20 ubuntu-latest Linux x64 runners × one original Hosting.Azure suite each.'
-            echo 'Exactly 20 diagnoses, one iteration each; no additional canary runner.'
+            echo 'Planned: 240 native Ubuntu Linux x64 full original Hosting.Azure suites, one iteration each.'
+            echo '160 baseline (workaround=0) versus 80 retry (workaround=1); every third index is retry.'
+            echo 'At most 20 concurrent suites; no additional canary runner or iteration.'
+            echo 'Version: sql-lsa-ab-v1. Identical candidate overlay and pinned image in both arms.'
             echo
             echo "| Setup | Full-suite matrix |"
             echo "|-------|------------|"
             echo "| $SETUP_RESULT | $SUITE_RESULT |"
             echo
             echo 'Discovery and TRX must each contain over 2000 cases and exactly one target.'
-            echo 'Check `sql-restart-ubuntu-latest-1` through `sql-restart-ubuntu-latest-20`'
-            echo 'for each SQL classification and separate suite outcome.'
+            cat <<'EOF'
+          Artifacts: `sql-restart-baseline-ubuntu-latest-<index>` for indices not divisible by 3;
+          `sql-restart-retry-ubuntu-latest-<index>` for indices 3, 6, ..., 240. Retention: 7 days.
+          Read `attempt-1/diagnosis.json` for each arm/version, qualified paired exposure, trigger,
+          EOF
+            echo 'recovery classification, and independent suite outcome. Do not infer denominators from planned counts.'
+            echo 'Verify each downloaded artifact digest before aggregating qualified completed paired exposures.'
+            echo 'An ordinary retry-arm pass with no exact trigger is not evidence of workaround efficacy.'
             echo 'Unrelated suite failures still fail the job, even when the SQL case passes.'
             echo 'Matrix failure can mean a test failure, capture gap, or infrastructure/incomplete run.'
             echo 'Cancelled jobs or missing artifacts are not passing observations; inspect each artifact.'
@@ -530,5 +551,7 @@ jobs:
             echo 'flush and launch failures before replacement die (exit 1), with no preceding'
             echo 'replacement kill/OOM, SQL readiness, or read. A readiness failure alone does not qualify.'
             echo 'Observed first signals and die status are reported independently, without a causal claim.'
+            echo 'Recovery additionally requires the exact once-only retry marker, a verified third lifecycle'
+            echo 'after replacement destruction, identical image/volume, and exact passed TRX with sentinel readback.'
           } >> "$GITHUB_STEP_SUMMARY"
           [[ "$SETUP_RESULT" == success && "$SUITE_RESULT" == success ]]
