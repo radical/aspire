@@ -256,10 +256,11 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
     [OuterloopTest("Requires network access to the public npm registry and Sigstore TUF service")]
     public async Task BuildApplication_VerifiesLatestPlaywrightNpmProvenance_UsingConfiguredTufCache()
     {
+        using var stageLogger = new NpmProvenanceStageLogger();
+        using var evidence = new NpmProvenanceEvidence(stageLogger);
         using var workspace = TemporaryWorkspace.CreateForCli(outputHelper);
         var aspireHome = workspace.CreateDirectory("aspire-home");
         using var aspireHomeOverride = new EnvVarOverride(CliPathHelper.AspireHomeEnvironmentVariable, aspireHome.FullName);
-        using var stageLogger = new NpmProvenanceStageLogger();
         using var loggerFactory = stageLogger.CreateFactory();
         using var host = await BuildHostAsync(testLoggerFactory: loggerFactory);
         using var timeoutSource = AsyncTestHelpers.CreateDefaultTimeoutTokenSource(milliseconds: 120_000);
@@ -275,6 +276,7 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         Assert.Equal(PlaywrightCliInstaller.PackageName, package.GetProperty("name").GetString());
         var version = package.GetProperty("version").GetString();
         Assert.False(string.IsNullOrEmpty(version));
+        evidence.SetVersion(version);
         outputHelper.WriteLine($"Verifying {PlaywrightCliInstaller.PackageName}@{version}");
 
         var distribution = package.GetProperty("dist");
@@ -286,6 +288,7 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
         Assert.Equal(distribution.GetProperty("integrity").GetString(), integrity);
 
         var checker = host.Services.GetRequiredService<INpmProvenanceChecker>();
+        evidence.CheckerEntered = true;
         var result = await checker.VerifyProvenanceAsync(
             PlaywrightCliInstaller.PackageName,
             version,
@@ -297,6 +300,8 @@ public class CliBootstrapTests(ITestOutputHelper outputHelper)
                         string.Equals(refInfo.Name, $"v{version}", StringComparison.Ordinal)),
             integrity,
             cancellationToken);
+        evidence.CheckerReturned = true;
+        evidence.Outcome = result.Outcome;
 
         Assert.True(result.IsVerified,
             $"Provenance verification failed for {PlaywrightCliInstaller.PackageName}@{version}: {result.Outcome}\n" +

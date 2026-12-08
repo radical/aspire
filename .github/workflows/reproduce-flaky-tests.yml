@@ -12,7 +12,19 @@
 name: Reproduce Flaky Tests
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      investigation_size:
+        description: "Fork-only Playwright provenance investigation (same revision for pilot and scale)"
+        type: choice
+        default: pilot
+        options:
+          - pilot
+          - full
+      pilot_run_id:
+        description: "Required for full: qualifying attempt-1 pilot run at this exact revision"
+        type: string
+        default: ""
 
 # ============================================================
 # CONFIGURATION — Edit these values to customize the test run
@@ -45,13 +57,185 @@ jobs:
 
   setup:
     name: Generate matrix
-    if: ${{ github.repository == 'microsoft/aspire' }}
+    if: ${{ github.repository == 'microsoft/aspire' || (github.repository == 'radical/aspire' && github.ref == 'refs/heads/ankj/cif-23026-instrumented-macos') }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     outputs:
-      matrix: ${{ steps.generate.outputs.matrix }}
+      matrix: ${{ steps.investigation.outputs.matrix || steps.generate.outputs.matrix }}
       is_cli_e2e: ${{ steps.detect_cli_e2e.outputs.is_cli_e2e }}
     steps:
+      # Dispatch pilot first, then full at the identical workflow/candidate SHA.
+      # No source edit is necessary to move from 1 to 250 independent macOS trials.
+      - name: Configure fork investigation
+        id: investigation
+        if: github.repository == 'radical/aspire'
+        env:
+          INVESTIGATION_SIZE: ${{ inputs.investigation_size }}
+          PILOT_RUN_ID: ${{ inputs.pilot_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import zipfile
+
+          repository = "radical/aspire"
+          branch = "ankj/cif-23026-instrumented-macos"
+          workflow_path = ".github/workflows/reproduce-flaky-tests.yml"
+          sha = os.environ["GITHUB_SHA"]
+          mode = os.environ["INVESTIGATION_SIZE"]
+          pilot = os.environ["PILOT_RUN_ID"]
+          method = "Aspire.Cli.Tests.CliBootstrapTests.BuildApplication_VerifiesLatestPlaywrightNpmProvenance_UsingConfiguredTufCache"
+
+          def require(condition):
+              if not condition:
+                  raise ValueError()
+
+          def api(path, paginate=False):
+              command = ["gh", "api", "--hostname", "github.com", "repos/" + repository + "/" + path]
+              if paginate:
+                  command += ["--paginate", "--slurp"]
+              return subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=120)
+
+          def listing(path, key):
+              pages = json.loads(api(path + "?per_page=100", paginate=True))
+              items = [item for page in pages for item in page[key]]
+              require(bool(pages) and all(page["total_count"] == len(items) for page in pages))
+              require(len({item["id"] for item in items}) == len(items))
+              return items
+
+          def integer(value, low, high):
+              return type(value) is int and low <= value <= high
+
+          def completed_steps_match(job, collector_conclusion):
+              steps = job.get("steps")
+              if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+                  return False
+              collector_name = "Run one original provenance test and retain sanitized evidence"
+              upload_name = "Upload fork provenance evidence (including passing pilots)"
+              collectors = [step for step in steps if step.get("name") == collector_name]
+              uploads = [step for step in steps if step.get("name") == upload_name]
+              if len(collectors) != 1 or len(uploads) != 1:
+                  return False
+              # A published hit cannot excuse a failed/partial upload or other
+              # infrastructure failure. Only the collector may fail for a hit.
+              return (
+                  collectors[0].get("status") == "completed" and collectors[0].get("conclusion") == collector_conclusion
+                  and uploads[0].get("status") == "completed" and uploads[0].get("conclusion") == "success"
+                  and all(step.get("status") == "completed" and step.get("conclusion") in ("success", "skipped")
+                          for step in steps if step is not collectors[0])
+              )
+
+          def validate_diagnostics(diagnostics):
+              require(set(diagnostics) == {"schema", "version", "stage", "checker_entered", "checker_returned", "outcome", "truncated", "events"})
+              require(type(diagnostics.get("schema")) is int and diagnostics["schema"] == 1 and diagnostics.get("truncated") is False)
+              events = diagnostics.get("events")
+              require(isinstance(events, list) and 1 <= len(events) <= 128)
+              stages = {
+                  "attestation-fetch", "slsa-bundle-extraction", "sigstore-bundle-deserialization",
+                  "sigstore-verification", "trusted-root", "tuf-root", "tuf-timestamp", "tuf-snapshot",
+                  "tuf-targets", "tuf-delegated", "tuf-target",
+              }
+              for event in events:
+                  require(set(event) == {"Stage", "Event", "Length", "XxHash3", "Code", "Count", "Success", "Exceptions"})
+                  require(event["Stage"] in stages and event["Event"] in {"begin", "returned", "response", "threw", "initialize-threw"})
+                  for key in ("Length", "Code", "Count"):
+                      require(event[key] is None or integer(event[key], 0, 2147483647))
+                  require(event["Success"] is None or type(event["Success"]) is bool)
+                  require(event["XxHash3"] is None or re.fullmatch(r"[0-9A-F]{16}", event["XxHash3"]) is not None)
+                  require(isinstance(event["Exceptions"], list) and len(event["Exceptions"]) <= 8)
+                  for exception in event["Exceptions"]:
+                      require(set(exception) == {"Type", "HResult", "HttpStatus", "HttpError", "SocketError", "Authentication"})
+                      require(re.fullmatch(r"[A-Za-z0-9.+_`]{1,160}", exception["Type"]) is not None)
+                      require(integer(exception["HResult"], -2147483648, 2147483647))
+                      for key, low, high in (("HttpStatus", 100, 599), ("HttpError", 0, 32), ("SocketError", -1, 20000)):
+                          require(exception[key] is None or integer(exception[key], low, high))
+                      require(type(exception["Authentication"]) is bool)
+
+          try:
+              require(mode in ("pilot", "full"))
+              require(os.environ["GITHUB_REPOSITORY"] == repository and os.environ["GITHUB_REF"] == "refs/heads/" + branch)
+              require(os.environ["GITHUB_WORKFLOW_REF"] == repository + "/" + workflow_path + "@refs/heads/" + branch)
+              require(os.environ["GITHUB_WORKFLOW_SHA"] == sha)
+              if mode == "pilot":
+                  require(not pilot)
+                  size = 1
+              else:
+                  require(re.fullmatch(r"[1-9][0-9]{0,19}", pilot) is not None and pilot != os.environ["GITHUB_RUN_ID"])
+                  workflow = json.loads(api("actions/workflows/reproduce-flaky-tests.yml"))
+                  run = json.loads(api("actions/runs/" + pilot))
+                  require(workflow["path"] == workflow_path and run["workflow_id"] == workflow["id"])
+                  require(run["id"] == int(pilot) and run["run_attempt"] == 1 and run["event"] == "workflow_dispatch")
+                  require(run["repository"]["full_name"] == repository and run["head_repository"]["full_name"] == repository)
+                  require(run["path"] == workflow_path and run["head_branch"] == branch and run["head_sha"] == sha)
+                  require(run["status"] == "completed" and run["conclusion"] in ("success", "failure"))
+                  jobs = listing("actions/runs/" + pilot + "/attempts/1/jobs", "jobs")
+                  matrix_jobs = [job for job in jobs if re.fullmatch(r"[a-z]+-latest #[1-9][0-9]*", job["name"])]
+                  require(len(matrix_jobs) == 1)
+                  job = matrix_jobs[0]
+                  require(job["name"] == "macos-latest #1" and "macos-latest" in job["labels"])
+                  require(job["run_id"] == int(pilot) and job["run_attempt"] == 1 and job["head_sha"] == sha)
+                  require(job["status"] == "completed" and job["conclusion"] in ("success", "failure"))
+                  artifacts = listing("actions/runs/" + pilot + "/artifacts", "artifacts")
+                  relevant = [artifact for artifact in artifacts if artifact["name"].startswith("provenance-")]
+                  require(len(relevant) == 1)
+                  artifact = relevant[0]
+                  require(artifact["name"] == "provenance-1-1" and not artifact["expired"])
+                  require(integer(artifact["size_in_bytes"], 1, 1048576))
+                  require(artifact["workflow_run"]["id"] == int(pilot) and artifact["workflow_run"]["head_sha"] == sha)
+                  archive_bytes = api("actions/artifacts/" + str(artifact["id"]) + "/zip")
+                  require(len(archive_bytes) <= 1048576)
+                  # Read only the two whitelisted JSON members; never extract a pilot archive.
+                  with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                      members = archive.infolist()
+                      require(len(members) == 2 and {member.filename for member in members} == {"receipt.json", "diagnostics.json"})
+                      require(all(0 < member.file_size <= 262144 for member in members))
+                      receipt = json.loads(archive.read("receipt.json"))
+                      diagnostics = json.loads(archive.read("diagnostics.json"))
+                  require(receipt["schema"] == 1 and receipt["investigation_size"] == "pilot")
+                  require(receipt["run_id"] == int(pilot) and receipt["attempt"] == 1 and receipt["runner"] == 1)
+                  require(receipt["candidate_sha"] == sha and receipt["workflow_sha"] == sha and receipt["test"] == method)
+                  require(all(type(receipt[key]) is int and receipt[key] == 1 for key in ("selected", "results", "named_results")))
+                  require(receipt["preflight_exit"] == 0 and receipt["phase"] == "completed" and receipt["qualified"] is True)
+                  require(receipt["checker_entered"] is True and receipt["checker_returned"] is True)
+                  require(re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[0-9A-Za-z.-]{1,40})?", receipt["version"]) is not None)
+                  require(receipt["stage"] in {
+                      "unknown", "attestation-fetch", "slsa-bundle-extraction", "sigstore-bundle-deserialization",
+                      "source-repository-parsing", "sigstore-verification-rejected", "sigstore-verification-threw",
+                      "signed-subject-verification", "verified-provenance-extraction", "provenance-field-verification",
+                  })
+                  validate_diagnostics(diagnostics)
+                  require(diagnostics["version"] == receipt["version"] and diagnostics["stage"] == receipt["stage"])
+                  require(diagnostics["checker_entered"] is True and diagnostics["checker_returned"] is True)
+                  passed = (
+                      receipt["classification"] == "verified-pass" and receipt["outcome"] == "Passed"
+                      and receipt["test_exit"] == 0 and receipt["hit"] is False
+                      and diagnostics["outcome"] == "Verified" and job["conclusion"] == "success"
+                      and completed_steps_match(job, "success")
+                      and run["conclusion"] == "success"
+                  )
+                  hit = (
+                      receipt["classification"] == "historical-assertion-hit" and receipt["outcome"] == "Failed"
+                      and receipt["test_exit"] == 2 and receipt["hit"] is True
+                      and diagnostics["outcome"] == "AttestationParseFailed" and job["conclusion"] == "failure"
+                      and completed_steps_match(job, "failure")
+                      and run["conclusion"] == "failure"
+                  )
+                  require(passed or hit)
+                  size = 250
+          except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError):
+              raise SystemExit("Fork configuration rejected: full requires a qualifying attempt-1 native pilot at the identical revision.")
+          matrix = {"include": [{"os": "macos-latest", "index": i} for i in range(1, size + 1)]}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("matrix=" + json.dumps(matrix) + "\n")
+          PY
+
       - name: Validate configuration
+        if: github.repository == 'microsoft/aspire'
         shell: bash
         run: |
           ERRORS=0
@@ -103,6 +287,7 @@ jobs:
 
       - name: Generate runner matrix
         id: generate
+        if: github.repository == 'microsoft/aspire'
         shell: bash
         run: |
           IFS=',' read -ra OSES <<< "${{ env.TARGET_OSES }}"
@@ -136,12 +321,15 @@ jobs:
     needs: [setup, build_cli_e2e_image]
     if: >-
       ${{
-        github.repository == 'microsoft/aspire' &&
+        (github.repository == 'microsoft/aspire' ||
+          (github.repository == 'radical/aspire' && github.ref == 'refs/heads/ankj/cif-23026-instrumented-macos')) &&
         !cancelled() &&
         needs.setup.result == 'success' &&
         (needs.build_cli_e2e_image.result == 'success' || needs.build_cli_e2e_image.result == 'skipped')
       }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -167,6 +355,16 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set immutable fork test configuration
+        if: github.repository == 'radical/aspire'
+        run: |
+          printf '%s\n' \
+            'TEST_PROJECT=Cli' \
+            'ITERATIONS_PER_RUNNER=1' \
+            'TEST_FILTER=--filter-method "Aspire.Cli.Tests.CliBootstrapTests.BuildApplication_VerifiesLatestPlaywrightNpmProvenance_UsingConfiguredTufCache"' \
+            'PROVENANCE_TEST_METHOD=Aspire.Cli.Tests.CliBootstrapTests.BuildApplication_VerifiesLatestPlaywrightNpmProvenance_UsingConfiguredTufCache' \
+            >> "$GITHUB_ENV"
 
       - name: Resolve SDK executable (Windows)
         if: runner.os == 'Windows'
@@ -274,7 +472,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run test iterations (Linux/macOS)
-        if: runner.os != 'Windows'
+        if: github.repository == 'microsoft/aspire' && runner.os != 'Windows'
         env:
           ASPIRE__TEST__DCPLOGBASEPATH: ${{ github.workspace }}/testresults/dcp
           NUGET_PACKAGES: ${{ github.workspace }}/.packages
@@ -347,7 +545,7 @@ jobs:
           if [ "$FAIL" -gt 0 ]; then exit 1; fi
 
       - name: Run test iterations (Windows)
-        if: runner.os == 'Windows'
+        if: github.repository == 'microsoft/aspire' && runner.os == 'Windows'
         shell: pwsh
         env:
           ASPIRE__TEST__DCPLOGBASEPATH: ${{ github.workspace }}/testresults/dcp
@@ -416,8 +614,232 @@ jobs:
 
           if ($fail -gt 0) { exit 1 }
 
+      - name: Run one original provenance test and retain sanitized evidence
+        if: github.repository == 'radical/aspire'
+        env:
+          INVESTIGATION_SIZE: ${{ inputs.investigation_size }}
+          SkipDefaultTestFilters: true
+          NUGET_PACKAGES: ${{ github.workspace }}/.packages
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          method = os.environ["PROVENANCE_TEST_METHOD"]
+          private = Path("provenance-private")
+          private.mkdir()
+          clean = Path("provenance-clean")
+          clean.mkdir()
+          receipt = {
+              "schema": 1, "test": method, "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "investigation_size": os.environ["INVESTIGATION_SIZE"],
+              "candidate_sha": os.environ["GITHUB_SHA"], "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "runner": int(os.environ["REPRODUCE_RUNNER_INDEX"]),
+              "selected": 0, "results": 0, "named_results": 0, "outcome": "missing",
+              "preflight_exit": None, "test_exit": None, "version": None, "stage": "unknown",
+              "checker_entered": False, "checker_returned": False,
+              "phase": "identity", "classification": "infrastructure", "qualified": False, "hit": False,
+          }
+          stages = {
+              "unknown", "attestation-fetch", "slsa-bundle-extraction", "sigstore-bundle-deserialization",
+              "source-repository-parsing", "sigstore-verification-rejected", "sigstore-verification-threw",
+              "signed-subject-verification", "verified-provenance-extraction", "provenance-field-verification",
+          }
+          diagnostic_stages = {
+              "attestation-fetch", "slsa-bundle-extraction", "sigstore-bundle-deserialization",
+              "sigstore-verification", "trusted-root", "tuf-root", "tuf-timestamp", "tuf-snapshot",
+              "tuf-targets", "tuf-delegated", "tuf-target",
+          }
+          outcomes = {
+              "Verified", "AttestationFetchFailed", "AttestationParseFailed", "SlsaProvenanceNotFound",
+              "PayloadDecodeFailed", "PackageIdentityMismatch", "PackageDigestMismatch",
+              "SourceRepositoryNotFound", "SourceRepositoryMismatch", "WorkflowMismatch",
+              "BuildTypeMismatch", "WorkflowRefMismatch",
+          }
+          version_pattern = r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[0-9A-Za-z.-]{1,40})?"
+
+          def bounded_json(path):
+              with path.open("rb") as stream:
+                  data = stream.read(262145)
+              if not 0 < len(data) <= 262144:
+                  raise ValueError()
+              return json.loads(data)
+
+          def integer(value, low, high):
+              return type(value) is int and low <= value <= high
+
+          def sanitize_evidence(raw):
+              if raw.get("Schema") != 1 or type(raw.get("DiagnosticsTruncated")) is not bool:
+                  raise ValueError()
+              version = raw.get("Version")
+              if version is not None and (not isinstance(version, str) or not re.fullmatch(version_pattern, version)):
+                  raise ValueError()
+              if raw.get("Stage") not in stages:
+                  raise ValueError()
+              if any(type(raw.get(key)) is not bool for key in ("CheckerEntered", "CheckerReturned")):
+                  raise ValueError()
+              events = raw.get("Diagnostics")
+              if not isinstance(events, list) or len(events) > 128:
+                  raise ValueError()
+              sanitized = []
+              for event in events:
+                  if event.get("Stage") not in diagnostic_stages or event.get("Event") not in {
+                      "begin", "returned", "response", "threw", "initialize-threw"
+                  }:
+                      raise ValueError()
+                  for key in ("Length", "Code", "Count"):
+                      if event.get(key) is not None and not integer(event[key], 0, 2147483647):
+                          raise ValueError()
+                  if event.get("Success") is not None and type(event["Success"]) is not bool:
+                      raise ValueError()
+                  digest = event.get("XxHash3")
+                  if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9A-F]{16}", digest)):
+                      raise ValueError()
+                  exceptions = event.get("Exceptions")
+                  if not isinstance(exceptions, list) or len(exceptions) > 8:
+                      raise ValueError()
+                  safe_exceptions = []
+                  for exception in exceptions:
+                      name = exception.get("Type")
+                      if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9.+_`]{1,160}", name):
+                          raise ValueError()
+                      if not integer(exception.get("HResult"), -2147483648, 2147483647):
+                          raise ValueError()
+                      for key, low, high in (("HttpStatus", 100, 599), ("HttpError", 0, 32), ("SocketError", -1, 20000)):
+                          if exception.get(key) is not None and not integer(exception[key], low, high):
+                              raise ValueError()
+                      if type(exception.get("Authentication")) is not bool:
+                          raise ValueError()
+                      safe_exceptions.append({key: exception[key] for key in (
+                          "Type", "HResult", "HttpStatus", "HttpError", "SocketError", "Authentication"
+                      )})
+                  sanitized.append({**{key: event[key] for key in (
+                      "Stage", "Event", "Length", "XxHash3", "Code", "Count", "Success"
+                  )}, "Exceptions": safe_exceptions})
+              return {
+                  "schema": 1, "version": version, "stage": raw["Stage"],
+                  "checker_entered": raw["CheckerEntered"], "checker_returned": raw["CheckerReturned"],
+                  "outcome": raw.get("Outcome") if raw.get("Outcome") in outcomes else None,
+                  "truncated": raw["DiagnosticsTruncated"], "events": sanitized,
+              }
+
+          try:
+              expected_ref = "refs/heads/ankj/cif-23026-instrumented-macos"
+              if (os.environ["GITHUB_REPOSITORY"] != "radical/aspire" or os.environ["GITHUB_REF"] != expected_ref
+                  or os.environ["RUNNER_OS"] != "macOS" or os.environ["RUNNER_ARCH"] != "ARM64"
+                  or os.environ["ITERATIONS_PER_RUNNER"] != "1"
+                  or os.environ["GITHUB_WORKFLOW_REF"] != "radical/aspire/.github/workflows/reproduce-flaky-tests.yml@" + expected_ref
+                  or os.environ["GITHUB_WORKFLOW_SHA"] != os.environ["GITHUB_SHA"]
+                  or subprocess.check_output(["git", "--no-pager", "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]):
+                  raise ValueError()
+              # Match run-tests.yml's CI launch properties. Discovery and TRX gates
+              # below reject missing results instead of trusting the launcher status.
+              command = [
+                  "./dotnet.sh", "test", "--project", os.environ["TEST_PROJECT_PATH"],
+                  "/p:ContinuousIntegrationBuild=true", "--no-launch-profile", "--no-restore", "--no-build",
+                  "--", "--filter-method", method, "--filter-not-trait", "quarantined=true",
+                  "--filter-not-trait", "category=failing",
+              ]
+              # MTP lists one fully qualified display name per line, as consumed by
+              # eng/scripts/split-test-projects-for-ci.ps1. No test body runs here.
+              receipt["phase"] = "discovery"
+              with (private / "discovery.log").open("w") as log:
+                  separator = command.index("--")
+                  discovery = command[:separator] + ["--list-tests"] + command[separator:]
+                  receipt["preflight_exit"] = subprocess.run(discovery, stdout=log, stderr=subprocess.STDOUT).returncode
+              lines = (private / "discovery.log").read_text().splitlines()
+              selected = [line.strip() for line in lines if re.fullmatch(r"\s*[A-Za-z_][A-Za-z0-9_.+`]+\.[A-Za-z_][A-Za-z0-9_]*(?:\(.*\))?\s*", line)]
+              receipt["selected"] = len(selected)
+              if (receipt["preflight_exit"] != 0 or selected != [method]
+                  or [line.strip() for line in lines].count("Discovered 1 tests.") != 1):
+                  receipt["classification"] = "preflight-rejected"
+                  raise ValueError()
+              environment = dict(os.environ, ASPIRE_PROVENANCE_EVIDENCE_FILE=str((private / "evidence.json").resolve()))
+              receipt["phase"] = "execution"
+              with (private / "execution.log").open("w") as log:
+                  receipt["test_exit"] = subprocess.run(command + [
+                      "--report-trx", "--report-trx-filename", "provenance.trx",
+                      "--results-directory", str(private.resolve()),
+                  ], env=environment, stdout=log, stderr=subprocess.STDOUT).returncode
+              receipt["phase"] = "trx-presence"
+              reports = list(private.rglob("*.trx"))
+              if len(reports) != 1:
+                  raise ValueError()
+              receipt["phase"] = "trx-parse"
+              with reports[0].open("rb") as stream:
+                  report_bytes = stream.read(1048577)
+              if not 0 < len(report_bytes) <= 1048576:
+                  raise ValueError()
+              report = ET.fromstring(report_bytes)
+              receipt["phase"] = "result-count"
+              results = report.findall("./{*}Results/{*}UnitTestResult")
+              named = [result for result in results if result.get("testName") == method]
+              receipt.update(results=len(results), named_results=len(named))
+              if len(results) != 1 or len(named) != 1:
+                  raise ValueError()
+              result = named[0]
+              receipt["outcome"] = result.get("outcome") if result.get("outcome") in ("Passed", "Failed", "NotExecuted") else "other"
+              if receipt["outcome"] == "NotExecuted":
+                  receipt["classification"] = "skipped"
+                  raise ValueError()
+              receipt["phase"] = "evidence-validation"
+              evidence = sanitize_evidence(bounded_json(private / "evidence.json"))
+              (clean / "diagnostics.json").write_text(json.dumps(evidence) + "\n")
+              for key in ("version", "stage", "checker_entered", "checker_returned"):
+                  receipt[key] = evidence[key]
+              receipt["phase"] = "counters"
+              counters = report.find("./{*}ResultSummary/{*}Counters")
+              expected_outcome = receipt["outcome"]
+              if (counters is None or counters.get("total") != "1" or counters.get("executed") != "1"
+                  or counters.get("passed") != ("1" if expected_outcome == "Passed" else "0")
+                  or counters.get("failed") != ("1" if expected_outcome == "Failed" else "0")):
+                  raise ValueError()
+              receipt["phase"] = "checker-completion"
+              if not receipt["checker_entered"] or not receipt["checker_returned"] or not receipt["version"]:
+                  receipt["classification"] = "pre-checker-or-incomplete"
+                  raise ValueError()
+              receipt["phase"] = "signature"
+              lines = (result.findtext("./{*}Output/{*}StdOut") or "").splitlines()
+              if lines.count("Verifying @playwright/cli@" + receipt["version"]) != 1:
+                  raise ValueError()
+              message = result.findtext("./{*}Output/{*}ErrorInfo/{*}Message") or ""
+              marker = "Provenance verification failed for @playwright/cli@" + receipt["version"] + ": AttestationParseFailed"
+              matching_assertion = marker in message.splitlines() and "Provenance verification stage: " + receipt["stage"] in message.splitlines()
+              receipt["qualified"] = (
+                  (expected_outcome == "Passed" and receipt["test_exit"] == 0 and evidence["outcome"] == "Verified")
+                  or (expected_outcome == "Failed" and receipt["test_exit"] == 2 and evidence["outcome"] == "AttestationParseFailed" and matching_assertion)
+              )
+              receipt["hit"] = receipt["qualified"] and expected_outcome == "Failed"
+              receipt["classification"] = "historical-assertion-hit" if receipt["hit"] else "verified-pass" if receipt["qualified"] else "other-test-failure"
+              receipt["phase"] = "completed"
+          except (OSError, ValueError, TypeError, KeyError, AttributeError, ET.ParseError, subprocess.SubprocessError):
+              # No raw collector output, payloads, paths, or exception messages leave
+              # this private directory. Missing/invalid evidence is never a trial.
+              pass
+          finally:
+              (clean / "receipt.json").write_text(json.dumps(receipt) + "\n")
+          print(json.dumps(receipt))
+          raise SystemExit(0 if receipt["qualified"] and receipt["outcome"] == "Passed" else 1)
+          PY
+
+      - name: Upload fork provenance evidence (including passing pilots)
+        if: ${{ always() && github.repository == 'radical/aspire' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance-${{ github.run_attempt }}-${{ matrix.index }}
+          path: |
+            provenance-clean/receipt.json
+            provenance-clean/diagnostics.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload failure logs
-        if: failure()
+        if: failure() && github.repository == 'microsoft/aspire'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: failures-${{ matrix.os }}-${{ matrix.index }}
@@ -425,13 +847,15 @@ jobs:
           if-no-files-found: ignore
 
   results:
-    if: ${{ always() && github.repository == 'microsoft/aspire' }}
+    if: ${{ always() && (github.repository == 'microsoft/aspire' || (github.repository == 'radical/aspire' && github.ref == 'refs/heads/ankj/cif-23026-instrumented-macos')) }}
     runs-on: ubuntu-latest
     name: Reproduce Results
     needs: [reproduce]
-    permissions: {}
+    permissions:
+      actions: read
     steps:
       - name: Summary
+        if: github.repository == 'microsoft/aspire'
         shell: bash
         run: |
           echo "## Reproduce Flaky Test Results" >> $GITHUB_STEP_SUMMARY
@@ -453,6 +877,181 @@ jobs:
           else
             echo "### ⚠️ Reproduce job was ${{ needs.reproduce.result }}" >> $GITHUB_STEP_SUMMARY
           fi
+
+      - name: Download fork receipts
+        id: download_receipts
+        if: github.repository == 'radical/aspire'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: provenance-${{ github.run_attempt }}-*
+          path: provenance-results
+
+      - name: Summarize fork receipts
+        if: ${{ always() && github.repository == 'radical/aspire' }}
+        env:
+          INVESTIGATION_SIZE: ${{ inputs.investigation_size }}
+          DOWNLOAD_OUTCOME: ${{ steps.download_receipts.outcome }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from collections import Counter, defaultdict
+          from pathlib import Path
+
+          expected = {"pilot": 1, "full": 250}[os.environ["INVESTIGATION_SIZE"]]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          sha = os.environ["GITHUB_SHA"]
+          method = "Aspire.Cli.Tests.CliBootstrapTests.BuildApplication_VerifiesLatestPlaywrightNpmProvenance_UsingConfiguredTufCache"
+          counts = Counter()
+          jobs_by_slot = defaultdict(list)
+          receipts_by_slot = defaultdict(list)
+
+          def bounded_json(path):
+              with path.open("rb") as stream:
+                  data = stream.read(262145)
+              if not 0 < len(data) <= 262144:
+                  raise ValueError()
+              return json.loads(data)
+
+          def completed_steps_match(job, collector_conclusion):
+              steps = job.get("steps")
+              if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+                  return False
+              collector_name = "Run one original provenance test and retain sanitized evidence"
+              upload_name = "Upload fork provenance evidence (including passing pilots)"
+              collectors = [step for step in steps if step.get("name") == collector_name]
+              uploads = [step for step in steps if step.get("name") == upload_name]
+              if len(collectors) != 1 or len(uploads) != 1:
+                  return False
+              # A published hit cannot excuse a failed/partial upload or other
+              # infrastructure failure. Only the collector may fail for a hit.
+              return (
+                  collectors[0].get("status") == "completed" and collectors[0].get("conclusion") == collector_conclusion
+                  and uploads[0].get("status") == "completed" and uploads[0].get("conclusion") == "success"
+                  and all(step.get("status") == "completed" and step.get("conclusion") in ("success", "skipped")
+                          for step in steps if step is not collectors[0])
+              )
+
+          try:
+              # Attempt-scoped pagination prevents stale rerun jobs and page-one-only
+              # aggregation from qualifying canceled/timed-out or absent matrix slots.
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+                  f"repos/radical/aspire/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+              ], stderr=subprocess.DEVNULL, timeout=120))
+              jobs = [job for page in pages for job in page["jobs"]]
+              if (not pages or any(page["total_count"] != len(jobs) for page in pages)
+                  or len({job["id"] for job in jobs}) != len(jobs)):
+                  raise ValueError()
+              for job in jobs:
+                  match = re.fullmatch(r"macos-latest #([1-9][0-9]*)", job["name"])
+                  if match is None:
+                      if job["name"].startswith("macos-latest #"):
+                          counts["invalid matrix jobs"] += 1
+                      continue
+                  slot = int(match[1])
+                  if not 1 <= slot <= expected:
+                      counts["invalid matrix jobs"] += 1
+                      continue
+                  jobs_by_slot[slot].append(job)
+          except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+              counts["job lookup failures"] += 1
+              jobs_by_slot.clear()
+
+          root = Path("provenance-results")
+          # download-artifact v8 flattens a singleton pattern match, but creates
+          # artifact-name subdirectories for multiple matches. Consume both, retaining
+          # duplicate-slot detection even when flat and nested receipts coexist.
+          # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/src/download-artifact.ts#L185-L194
+          paths = ([root / "receipt.json"] if (root / "receipt.json").is_file() else []) + list(root.glob("*/receipt.json"))
+          if os.environ["DOWNLOAD_OUTCOME"] != "success":
+              counts["artifact download failures"] += 1
+              paths = []
+          for path in paths:
+              try:
+                  receipt = bounded_json(path)
+                  slot = receipt["runner"]
+                  if (receipt["schema"] != 1 or receipt["test"] != method
+                      or receipt["investigation_size"] != os.environ["INVESTIGATION_SIZE"]
+                      or receipt["workflow_sha"] != os.environ["GITHUB_WORKFLOW_SHA"]
+                      or receipt["candidate_sha"] != sha or receipt["attempt"] != attempt
+                      or receipt["run_id"] != run_id or type(slot) is not int or not 1 <= slot <= expected
+                      or (path.parent != root and path.parent.name != f"provenance-{attempt}-{slot}")):
+                      raise ValueError()
+                  receipts_by_slot[slot].append((receipt, path.parent))
+              except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                  counts["invalid receipts"] += 1
+          for slot in range(1, expected + 1):
+              receipts = receipts_by_slot[slot]
+              jobs = jobs_by_slot[slot]
+              if not receipts:
+                  counts["missing receipts"] += 1
+              elif len(receipts) != 1:
+                  counts["invalid receipts"] += len(receipts)
+              if not jobs:
+                  counts["missing matrix jobs"] += 1
+                  continue
+              if len(jobs) != 1:
+                  counts["invalid matrix jobs"] += len(jobs)
+                  continue
+              job = jobs[0]
+              if (job.get("run_id") != run_id or job.get("run_attempt") != attempt
+                  or job.get("head_sha") != sha or not isinstance(job.get("labels"), list)
+                  or "macos-latest" not in job["labels"]):
+                  counts["invalid matrix jobs"] += 1
+                  continue
+              if job.get("status") != "completed" or job.get("conclusion") not in ("success", "failure"):
+                  counts["excluded non-terminal, canceled or timed-out jobs"] += 1
+                  continue
+              if len(receipts) != 1:
+                  continue
+              receipt, directory = receipts[0]
+              try:
+                  passed = (
+                      receipt["classification"] == "verified-pass" and receipt["qualified"] is True
+                      and receipt["hit"] is False and receipt["outcome"] == "Passed"
+                      and receipt["test_exit"] == 0 and job["conclusion"] == "success"
+                      and completed_steps_match(job, "success")
+                  )
+                  hit = (
+                      receipt["classification"] == "historical-assertion-hit" and receipt["qualified"] is True
+                      and receipt["hit"] is True and receipt["outcome"] == "Failed"
+                      and receipt["test_exit"] == 2 and job["conclusion"] == "failure"
+                      and completed_steps_match(job, "failure")
+                  )
+                  if not (passed or hit):
+                      counts["excluded (skipped, pre-checker, other failure, infrastructure)"] += 1
+                      continue
+                  diagnostics = bounded_json(directory / "diagnostics.json")
+                  if (receipt["phase"] != "completed" or receipt["preflight_exit"] != 0
+                      or any(type(receipt[key]) is not int or receipt[key] != 1 for key in ("selected", "results", "named_results"))
+                      or receipt["checker_entered"] is not True or receipt["checker_returned"] is not True
+                      or diagnostics["schema"] != 1 or not isinstance(diagnostics["events"], list) or not diagnostics["events"]
+                      or diagnostics["version"] != receipt["version"] or diagnostics["stage"] != receipt["stage"]
+                      or diagnostics["outcome"] != ("Verified" if passed else "AttestationParseFailed")):
+                      raise ValueError()
+                  counts["verified passes" if passed else "historical assertion hits"] += 1
+              except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                  counts["invalid receipts"] += 1
+          labels = (
+              "verified passes", "historical assertion hits",
+              "excluded (skipped, pre-checker, other failure, infrastructure)",
+              "excluded non-terminal, canceled or timed-out jobs", "missing receipts", "invalid receipts",
+              "missing matrix jobs", "invalid matrix jobs", "job lookup failures", "artifact download failures",
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Fork-only Playwright provenance investigation\n\n")
+              summary.write(f"Expected: {expected} macOS arm64 runners, one original test per runner.\n\n")
+              for label in labels:
+                  summary.write(f"- {label}: {counts[label]}\n")
+              summary.write("\nArtifacts contain only receipt.json and sanitized diagnostics.json; raw TRX and collector logs are not uploaded.\n")
+          if counts["verified passes"] != expected or any(counts[label] for label in labels[1:]):
+              raise SystemExit(1)
+          PY
 
       - name: Fail if reproduce did not succeed
         if: ${{ needs.reproduce.result != 'success' }}

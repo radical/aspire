@@ -78,7 +78,9 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
         }
 
         // Extract the SLSA provenance bundle JSON from the npm attestation response.
+        NpmProvenanceDiagnostics.Record("slsa-bundle-extraction", "begin", json);
         var bundleJson = ExtractSlsaBundleJson(json, out var parseFailed);
+        NpmProvenanceDiagnostics.Record("slsa-bundle-extraction", "returned", bundleJson, success: bundleJson is not null);
         if (bundleJson is null)
         {
             var outcome = parseFailed
@@ -94,10 +96,13 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
         SigstoreBundle bundle;
         try
         {
+            NpmProvenanceDiagnostics.Record("sigstore-bundle-deserialization", "begin", bundleJson);
             bundle = SigstoreBundle.Deserialize(bundleJson);
+            NpmProvenanceDiagnostics.Record("sigstore-bundle-deserialization", "returned", success: true);
         }
         catch (Exception ex)
         {
+            NpmProvenanceDiagnostics.Record("sigstore-bundle-deserialization", "threw", exception: ex);
             _logger.LogDebug(ex, "Failed to deserialize Sigstore bundle for {PackageSpecifier}", NpmPackageInfo.FormatPackageSpecifier(packageName, version));
             return new ProvenanceVerificationResult { Outcome = ProvenanceVerificationOutcome.AttestationParseFailed };
         }
@@ -156,7 +161,9 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
             var url = $"{NpmRegistryAttestationsBaseUrl}/{encodedPackage}@{version}";
 
             _logger.LogDebug("Fetching attestations from {Url}", url);
+            NpmProvenanceDiagnostics.Record("attestation-fetch", "begin");
             var response = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            NpmProvenanceDiagnostics.Record("attestation-fetch", "response", code: (int)response.StatusCode, success: response.IsSuccessStatusCode);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -164,12 +171,20 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
                 return null;
             }
 
-            return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            NpmProvenanceDiagnostics.Record("attestation-fetch", "returned", json);
+            return json;
         }
         catch (HttpRequestException ex)
         {
+            NpmProvenanceDiagnostics.Record("attestation-fetch", "threw", exception: ex);
             _logger.LogDebug(ex, "Failed to fetch attestations for {PackageSpecifier}", NpmPackageInfo.FormatPackageSpecifier(packageName, version));
             return null;
+        }
+        catch (Exception ex)
+        {
+            NpmProvenanceDiagnostics.Record("attestation-fetch", "threw", exception: ex);
+            throw;
         }
     }
 
@@ -189,8 +204,9 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
         {
             doc = JsonNode.Parse(attestationJson);
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            NpmProvenanceDiagnostics.Record("slsa-bundle-extraction", "threw", exception: ex);
             parseFailed = true;
             return null;
         }
@@ -264,8 +280,10 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
 
         try
         {
+            NpmProvenanceDiagnostics.Record("sigstore-verification", "begin");
             var (success, result) = await _verifyBundleWithPolicyAsync(
                 bundle, policy, sriIntegrity, cancellationToken).ConfigureAwait(false);
+            NpmProvenanceDiagnostics.Record("sigstore-verification", "returned", success: success);
 
             if (!success)
             {
@@ -283,6 +301,7 @@ internal sealed class SigstoreNpmProvenanceChecker : INpmProvenanceChecker
         }
         catch (Exception ex)
         {
+            NpmProvenanceDiagnostics.Record("sigstore-verification", "threw", exception: ex);
             _logger.LogWarning(ex, "Sigstore verification threw an exception for {PackageSpecifier}", NpmPackageInfo.FormatPackageSpecifier(packageName, version));
             return (new ProvenanceVerificationResult { Outcome = ProvenanceVerificationOutcome.AttestationParseFailed }, null);
         }

@@ -606,9 +606,7 @@ public class Program
                     ? new InMemoryTufCache()
                     : new FileSystemTufCache(Path.Combine(executionContext.CacheDirectory.FullName, "tuf"));
 
-                return new TufTrustRootProvider(
-                    TufTrustRootProvider.ProductionUrl,
-                    new TufTrustRootProviderOptions { Cache = cache });
+                return NpmProvenanceDiagnostics.CreateTrustRootProvider(cache);
             }
             catch (Exception ex) when (!isCompletion && ex is IOException or UnauthorizedAccessException)
             {
@@ -619,9 +617,7 @@ public class Program
                     ex,
                     "Unable to initialize the TUF disk cache. Using an in-memory cache for this process.");
 
-                return new TufTrustRootProvider(
-                    TufTrustRootProvider.ProductionUrl,
-                    new TufTrustRootProviderOptions { Cache = new InMemoryTufCache() });
+                return NpmProvenanceDiagnostics.CreateTrustRootProvider(new InMemoryTufCache());
             }
         });
         builder.Services.AddSingleton(serviceProvider =>

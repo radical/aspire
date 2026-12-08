@@ -11,6 +11,35 @@ internal sealed class NpmProvenanceStageLogger : ILoggerProvider, ILogger
 {
     private readonly object _lock = new();
     private string? _stage;
+    private readonly List<NpmProvenanceDiagnostics.Observation> _diagnostics = [];
+
+    public NpmProvenanceDiagnostics.Observation[] Diagnostics
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _diagnostics.ToArray();
+            }
+        }
+    }
+
+    public bool DiagnosticsTruncated { get; private set; }
+
+    public void RecordDiagnostic(NpmProvenanceDiagnostics.Observation observation)
+    {
+        lock (_lock)
+        {
+            if (_diagnostics.Count < 128)
+            {
+                _diagnostics.Add(observation);
+            }
+            else
+            {
+                DiagnosticsTruncated = true;
+            }
+        }
+    }
 
     public string Stage
     {
