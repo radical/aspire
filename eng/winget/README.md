@@ -62,9 +62,9 @@ still targets .NET 9. This
 side-effect-free smoke catches runtime compatibility changes before the release
 pipeline attempts a public submission; it does not exercise credentials or
 submission. The release WinGet job repeats the startup check whenever the
-`wingetcreate` path is selected, including dry-run and non-production-branch
-builds. The ESRP preparation path does not run that check, and the normal
-submission step remains limited to non-dry-run production builds.
+`wingetcreate` path is selected, including dry-run builds. The ESRP preparation
+path does not run that check, and the normal submission step runs only for
+non-dry-run builds.
 
 An experimental `UseEsrpForWinGet` option selects an independent preparation
 template when `DryRun=true`; it does not invoke ESRP or submit a PR. The
