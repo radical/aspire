@@ -29,7 +29,7 @@ export interface LaunchedChildProcessIdentity {
 }
 
 export interface LaunchedChildProcessCommandRunner {
-    run(command: string, args: readonly string[], cancellationToken?: vscode.CancellationToken, timeoutMs?: number): Promise<string>;
+    run(command: string, args: readonly string[], cancellationToken?: vscode.CancellationToken, timeoutMs?: number, trace?: WindowsProcessQueryTrace): Promise<string>;
 }
 
 export interface LaunchedChildProcessFileSystem {
@@ -47,6 +47,76 @@ const maxProcessListingLength = 16 * 1024 * 1024;
 const windowsProcessProperties = 'ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine';
 const windowsProcessQuery = `$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ${windowsProcessProperties} | ConvertTo-Json -Compress`;
 const linuxDeletedExecutableMarker = ' (deleted)';
+
+type WindowsProcessQueryEvent = 'spawnCall' | 'spawnReturned' | 'spawned' | 'stdoutStarted' |
+    'exit' | 'close' | 'childError' | 'outputCap' | 'cancelled' | 'timeout' | 'parseStarted';
+
+interface WindowsProcessQueryTrace {
+    mark(event: WindowsProcessQueryEvent, code?: number | null, signal?: NodeJS.Signals | null, late?: boolean): void;
+    stdoutChars: number;
+}
+
+let windowsProcessQueryTraceTest: string | undefined;
+let windowsProcessQueryTraceSerial = 0;
+let windowsProcessQueryTracesFlushed = false;
+const bufferedWindowsProcessQueryTraces: Array<() => void> = [];
+
+export function setWindowsProcessQueryTraceTest(test: string | undefined): void {
+    windowsProcessQueryTraceTest = test;
+}
+
+export function flushWindowsProcessQueryTraces(): void {
+    windowsProcessQueryTraceTest = undefined;
+    windowsProcessQueryTracesFlushed = true;
+    for (const write of bufferedWindowsProcessQueryTraces.splice(0)) {
+        write();
+    }
+}
+
+function startWindowsProcessQueryTrace(test: string | undefined, timeoutMs: number | undefined) {
+    if (test === undefined || windowsProcessQueryTracesFlushed || process.env.ASPIRE_WINDOWS_PROCESS_QUERY_TRACE !== '1' || windowsProcessQueryTraceSerial >= 32) {
+        return undefined;
+    }
+
+    const serial = ++windowsProcessQueryTraceSerial;
+    const monotonicStart = performance.now();
+    const wallStart = Date.now();
+    const elapsed = () => ({
+        monotonicMs: Math.round(performance.now() - monotonicStart),
+        wallMs: Date.now() - wallStart,
+    });
+    const events: Array<{ event: WindowsProcessQueryEvent; monotonicMs: number; wallMs: number; code?: number | null; signal?: NodeJS.Signals | null; late?: boolean }> = [];
+    let flushed = false;
+    let settled: { outcome: 'commandFailed' | 'parseFailed' | 'parsed'; monotonicMs: number; wallMs: number; processCount?: number } | undefined;
+    const trace: WindowsProcessQueryTrace = {
+        mark: (event, code, signal, late) => {
+            if (!flushed) {
+                events.push({ event, ...elapsed(), code, signal, late: late || undefined });
+            }
+        },
+        stdoutChars: 0,
+    };
+    // Serialize only at suite teardown, after ordinary cleanup deadlines. Until then retain late
+    // child events without delaying the caller's completion or extending its timeout.
+    bufferedWindowsProcessQueryTraces.push(() => {
+        flushed = true;
+        try {
+            console.log(`[Windows process query] ${JSON.stringify({
+                serial, test, timeoutMs: timeoutMs ?? 1_000, settled, events,
+                stdoutChars: trace.stdoutChars, noCloseAtFlush: !events.some(entry => entry.event === 'close'),
+            })}`);
+        }
+        catch {
+            // Diagnostics must not fail the suite teardown.
+        }
+    });
+    return {
+        trace,
+        finish(outcome: 'commandFailed' | 'parseFailed' | 'parsed', processCount?: number) {
+            settled = { outcome, ...elapsed(), processCount };
+        },
+    };
+}
 
 export function parsePosixProcessList(output: string): readonly LaunchedChildProcess[] {
     const processes: LaunchedChildProcess[] = [];
@@ -350,6 +420,7 @@ export class LaunchedChildProcessResolver {
 
 export class SystemLaunchedChildProcessQuery implements LaunchedChildProcessQuery {
     readonly canTrustListedProcessIdentity: boolean;
+    private readonly _traceTest = windowsProcessQueryTraceTest;
 
     constructor(
         private readonly _platform: NodeJS.Platform = process.platform,
@@ -360,21 +431,31 @@ export class SystemLaunchedChildProcessQuery implements LaunchedChildProcessQuer
     }
 
     async listProcesses(cancellationToken?: vscode.CancellationToken, timeoutMs?: number): Promise<readonly LaunchedChildProcess[]> {
-        const output = this._platform === 'win32'
-            ? await this._commandRunner.run(
+        if (this._platform !== 'win32') {
+            return parsePosixProcessList(await this._commandRunner.run('ps', ['-axo', 'pid=,ppid='], cancellationToken, timeoutMs));
+        }
+
+        const diagnostic = startWindowsProcessQueryTrace(this._traceTest, timeoutMs);
+        const traceArgs: [WindowsProcessQueryTrace?] = diagnostic ? [diagnostic.trace] : [];
+        let outcome: 'commandFailed' | 'parseFailed' | 'parsed' = 'commandFailed';
+        let processCount: number | undefined;
+        try {
+            const output = await this._commandRunner.run(
                 'powershell.exe',
                 ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsProcessQuery],
                 cancellationToken,
-                timeoutMs)
-            : await this._commandRunner.run(
-                'ps',
-                ['-axo', 'pid=,ppid='],
-                cancellationToken,
-                timeoutMs);
-
-        return this._platform === 'win32'
-            ? parseWindowsProcessList(output)
-            : parsePosixProcessList(output);
+                timeoutMs,
+                ...traceArgs);
+            outcome = 'parseFailed';
+            diagnostic?.trace.mark('parseStarted');
+            const processes = parseWindowsProcessList(output);
+            processCount = processes.length;
+            outcome = 'parsed';
+            return processes;
+        }
+        finally {
+            diagnostic?.finish(outcome, processCount);
+        }
     }
 
     async getProcess(processId: number, cancellationToken?: vscode.CancellationToken, timeoutMs?: number): Promise<LaunchedChildProcess | undefined> {
@@ -482,16 +563,24 @@ export class SystemLaunchedChildProcessCommandRunner implements LaunchedChildPro
     ) {
     }
 
-    run(command: string, args: readonly string[], cancellationToken?: vscode.CancellationToken, timeoutMs = 1_000): Promise<string> {
+    run(command: string, args: readonly string[], cancellationToken?: vscode.CancellationToken, timeoutMs = 1_000, trace?: WindowsProcessQueryTrace): Promise<string> {
         return new Promise((resolve, reject) => {
             let completed = false;
             let cancellationRegistration: vscode.Disposable | undefined;
             let timeout: ReturnType<typeof setTimeout> | undefined;
             let output = '';
+            trace?.mark('spawnCall');
             const process = this._spawn(command, args, {
                 stdio: 'pipe',
                 windowsHide: true,
             });
+            if (trace) {
+                trace.mark('spawnReturned');
+                process.once('spawn', () => { trace.mark('spawned'); });
+                process.once('exit', (code, signal) => {
+                    trace.mark('exit', code, signal, completed);
+                });
+            }
 
             const complete = (action: () => void) => {
                 if (completed) {
@@ -505,7 +594,10 @@ export class SystemLaunchedChildProcessCommandRunner implements LaunchedChildPro
                 cancellationRegistration?.dispose();
                 action();
             };
-            const fail = () => {
+            const fail = (event: 'childError' | 'outputCap' | 'cancelled' | 'timeout') => {
+                if (!completed) {
+                    trace?.mark(event);
+                }
                 // Discovery owns this short-lived `ps` or PowerShell child only. Never signal the
                 // launched workload or any descendant while resolving an attach target.
                 if (!process.killed) {
@@ -516,8 +608,14 @@ export class SystemLaunchedChildProcessCommandRunner implements LaunchedChildPro
 
             process.stdout.setEncoding('utf8');
             process.stdout.on('data', (chunk: string) => {
+                if (trace && !completed) {
+                    if (trace.stdoutChars === 0 && chunk.length > 0) {
+                        trace.mark('stdoutStarted');
+                    }
+                    trace.stdoutChars += chunk.length;
+                }
                 if (output.length + chunk.length > maxProcessListingLength) {
-                    fail();
+                    fail('outputCap');
                     return;
                 }
 
@@ -526,8 +624,9 @@ export class SystemLaunchedChildProcessCommandRunner implements LaunchedChildPro
             // Drain stderr so a failed fixed query cannot block on a full pipe. Its contents may
             // include command text and are intentionally neither logged nor returned.
             process.stderr.resume();
-            process.on('error', fail);
-            process.on('close', exitCode => {
+            process.on('error', () => fail('childError'));
+            process.on('close', (exitCode, signal) => {
+                trace?.mark('close', exitCode, signal, completed);
                 if (exitCode === 0) {
                     complete(() => resolve(output));
                 }
@@ -536,10 +635,10 @@ export class SystemLaunchedChildProcessCommandRunner implements LaunchedChildPro
                 }
             });
 
-            cancellationRegistration = cancellationToken?.onCancellationRequested(fail);
-            timeout = setTimeout(fail, Math.max(1, timeoutMs));
+            cancellationRegistration = cancellationToken?.onCancellationRequested(() => fail('cancelled'));
+            timeout = setTimeout(() => fail('timeout'), Math.max(1, timeoutMs));
             if (cancellationToken?.isCancellationRequested) {
-                fail();
+                fail('cancelled');
             }
         });
     }

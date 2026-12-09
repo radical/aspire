@@ -6,7 +6,7 @@ import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import { AspireDebugSession } from '../debugger/AspireDebugSession';
-import { SystemLaunchedChildProcessQuery } from '../debugger/launchedChildProcessDiscovery';
+import { flushWindowsProcessQueryTraces, setWindowsProcessQueryTraceTest, SystemLaunchedChildProcessQuery } from '../debugger/launchedChildProcessDiscovery';
 import { denoAppHostInspectorAttachTimeoutMs, nodeDebuggerExtension } from '../debugger/languages/node';
 import { AspireResourceExtendedDebugConfiguration, NodeLaunchConfiguration } from '../dcp/types';
 
@@ -131,9 +131,18 @@ suite('Node Debugger Deno AppHost inspector attach (js-debug)', function () {
     });
 
     suiteTeardown(async () => {
-        controlSockets.forEach(socket => socket.destroy());
-        await new Promise<void>(resolve => controlServer.close(() => resolve()));
-        fs.rmSync(tempDir, { recursive: true, force: true });
+        try {
+            controlSockets.forEach(socket => socket.destroy());
+            await new Promise<void>(resolve => controlServer.close(() => resolve()));
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+        finally {
+            flushWindowsProcessQueryTraces();
+        }
+    });
+
+    setup(function () {
+        setWindowsProcessQueryTraceTest(this.currentTest?.title);
     });
 
     teardown(async function () {
