@@ -195,6 +195,11 @@ function ConvertTo-PublicEvidence($State) {
         collectorPreProbeChildResult = [int]$State.collectorPreProbeChildResult
         collectorPreProbeMatchingStarts = [int]$State.collectorPreProbeMatchingStarts
         collectorPreProbeMatchingStops = [int]$State.collectorPreProbeMatchingStops
+        collectorPreProbeStopNotificationSeen = [bool]$State.collectorPreProbeStopNotificationSeen
+        collectorPreProbeStopPidMatched = [bool]$State.collectorPreProbeStopPidMatched
+        collectorPreProbeStopProjectionFailure = [int]$State.collectorPreProbeStopProjectionFailure
+        collectorPreProbeStopDrain = [int]$State.collectorPreProbeStopDrain
+        collectorPreProbeSubscriptionError = [int]$State.collectorPreProbeSubscriptionError
         collectorPostProbeVerified = [bool]$State.collectorPostProbeVerified
         collectorBoundExceeded = [bool]$State.collectorBoundExceeded
         selectedProcessCoverageVerified = [bool]$State.selectedProcessCoverageVerified
@@ -246,6 +251,9 @@ $state = @{
     buildSucceeded = $false; collectorStarted = $false; collectorPreProbeVerified = $false
     collectorPreProbeSubphase = 0; collectorPreProbeChildResult = 0
     collectorPreProbeMatchingStarts = 0; collectorPreProbeMatchingStops = 0
+    collectorPreProbeStopNotificationSeen = $false; collectorPreProbeStopPidMatched = $false
+    collectorPreProbeStopProjectionFailure = 0
+    collectorPreProbeStopDrain = 0; collectorPreProbeSubscriptionError = 0
     collectorPostProbeVerified = $false; collectorBoundExceeded = $false
     selectedProcessCoverageVerified = $false; parentStartObserved = $false; rawTracePresent = $false
     hostId = 0; mtpStartedUtc = $null; mtpExitedUtc = $null; cancellationTerminationUtc = $null
@@ -261,32 +269,102 @@ $state = @{
 }
 $subscriptions = @()
 $script:processEvents = [System.Collections.Generic.List[object]]::new()
+$script:preProbeId = 0
 $heartbeat = $null
 $canary = $null
 $public = $null
 
+function Read-UnsignedEventValue($Value, [ulong] $Maximum) {
+    # CIM declares these properties as uint32/uint64. Reject absent values and
+    # coercions (null -> 0, Boolean -> 1, fractional/string values) explicitly.
+    if ($null -eq $Value -or
+        ($Value -isnot [uint32] -and $Value -isnot [uint64] -and
+         $Value -isnot [int32] -and $Value -isnot [int64]) -or
+        $Value -lt 0 -or $Value -gt $Maximum) { throw 'Invalid numeric event property.' }
+    return [ulong]$Value
+}
+
+function ConvertTo-ProcessEvent($Item, [bool] $Stopped) {
+    $trackStop = $Stopped -and $script:preProbeId -gt 0
+    # Failure: 0 none, 1 envelope, 2 PID, 3 parent, 4 FILETIME, 5 exit status.
+    # Only existence/matching/failure kind is public, never another process's ID.
+    $stage = 1
+    $subscriptionError = $false
+    try {
+        $argsType = $Item.SourceEventArgs.GetType().FullName
+        # v7.6.6 CimIndicationWatcher.cs:218-229 maps subscription exceptions to
+        # CimIndicationEventExceptionEventArgs (Exception), NOT instance args
+        # (NewEvent). Never inspect or publish the exception payload.
+        # https://github.com/PowerShell/PowerShell/blob/v7.6.6/src/Microsoft.Management.Infrastructure.CimCmdlets/CimIndicationWatcher.cs
+        if ($argsType -ceq 'Microsoft.Management.Infrastructure.CimCmdlets.CimIndicationEventExceptionEventArgs') {
+            $subscriptionError = $true
+            if ($script:preProbeId -gt 0) {
+                # Subscription error: 0 none, 1 start subscription, 2 stop.
+                $state.collectorPreProbeSubscriptionError = if ($Stopped) { 2 } else { 1 }
+            }
+            throw 'Subscription error notification.'
+        }
+        if ($argsType -cne 'Microsoft.Management.Infrastructure.CimCmdlets.CimIndicationEventInstanceEventArgs') {
+            throw 'Invalid indication envelope.'
+        }
+        $eventData = $Item.SourceEventArgs.NewEvent
+        if ($null -eq $eventData) { throw 'Missing event envelope.' }
+        if ($trackStop) { $state.collectorPreProbeStopNotificationSeen = $true }
+        $stage = 2
+        $processId = [uint32](Read-UnsignedEventValue $eventData.ProcessID ([uint32]::MaxValue))
+        if ($trackStop -and $processId -eq $script:preProbeId) {
+            $state.collectorPreProbeStopPidMatched = $true
+        }
+        $stage = 3
+        $parentId = [uint32](Read-UnsignedEventValue $eventData.ParentProcessID ([uint32]::MaxValue))
+        $stage = 4
+        $utc = [datetime]::FromFileTimeUtc([long](Read-UnsignedEventValue $eventData.TIME_CREATED ([long]::MaxValue)))
+        $stage = 5
+        $exitCode = if ($Stopped) {
+            $status = [uint32](Read-UnsignedEventValue $eventData.ExitStatus ([uint32]::MaxValue))
+            [BitConverter]::ToInt32([BitConverter]::GetBytes($status), 0)
+        } else { $null }
+        return @{
+            kind = if ($Stopped) { 'stop' } else { 'start' }
+            processId = $processId; parentId = $parentId; utc = $utc; exitCode = $exitCode
+        }
+    } catch {
+        if ($trackStop -and -not $subscriptionError) { $state.collectorPreProbeStopProjectionFailure = $stage }
+        throw
+    }
+}
+
 function Receive-ProcessEvents {
-    foreach ($subscription in $subscriptions) {
-        if (@(Get-EventSubscriber -SourceIdentifier $subscription -ErrorAction Stop).Count -ne 1) {
-            throw 'Collector subscription missing.'
+    $tracking = $script:preProbeId -gt 0
+    $inStopDrain = $false
+    # Latest drain attempt: 0 none, 1 before stop queue, 2 in stop queue,
+    # 3 completed/no match yet, 4 completed/match seen, 5 fault before stop,
+    # 6 fault in stop. A later fault must not look like an earlier empty poll.
+    if ($tracking) { $state.collectorPreProbeStopDrain = 1 }
+    try {
+        foreach ($subscription in $subscriptions) {
+            $inStopDrain = $subscription -ceq 'cli-host-stop'
+            if ($tracking -and $inStopDrain) { $state.collectorPreProbeStopDrain = 2 }
+            if (@(Get-EventSubscriber -SourceIdentifier $subscription -ErrorAction Stop).Count -ne 1) {
+                throw 'Collector subscription missing.'
+            }
+            foreach ($item in @(Get-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue)) {
+                try {
+                    if ($script:processEvents.Count -ge 50000) {
+                        $state.collectorBoundExceeded = $true
+                        throw 'Collector bound exceeded.'
+                    }
+                    $stopped = $subscription -eq 'cli-host-stop'
+                    $script:processEvents.Add((ConvertTo-ProcessEvent $item $stopped))
+                } finally { Remove-Event -EventIdentifier $item.EventIdentifier }
+            }
+            if ($tracking -and $inStopDrain) {
+                $state.collectorPreProbeStopDrain = if ($state.collectorPreProbeStopPidMatched) { 4 } else { 3 }
+            }
         }
-        foreach ($item in @(Get-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue)) {
-            try {
-                if ($script:processEvents.Count -ge 50000) {
-                    $state.collectorBoundExceeded = $true
-                    throw 'Collector bound exceeded.'
-                }
-                $eventData = $item.SourceEventArgs.NewEvent
-                $stopped = $subscription -eq 'cli-host-stop'
-                $script:processEvents.Add(@{
-                    kind = if ($stopped) { 'stop' } else { 'start' }
-                    processId = [uint32]$eventData.ProcessID
-                    parentId = [uint32]$eventData.ParentProcessID
-                    utc = [datetime]::FromFileTimeUtc([long]$eventData.TIME_CREATED)
-                    exitCode = if ($stopped) { [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$eventData.ExitStatus), 0) } else { $null }
-                })
-            } finally { Remove-Event -EventIdentifier $item.EventIdentifier }
-        }
+    } catch {
+        if ($tracking) { $state.collectorPreProbeStopDrain = if ($inStopDrain) { 6 } else { 5 } }
+        throw
     }
 }
 
@@ -392,6 +470,7 @@ function Confirm-CollectorProbe([string] $Name, [int] $Code) {
     try {
         if ($preProbe) { $state.collectorPreProbeSubphase = 1 }
         $child = Start-PrivateProcess $pwsh @('-NoProfile', '-Command', "[Environment]::Exit($Code)") $Name
+        if ($preProbe) { $script:preProbeId = $child.process.Id }
         if ($preProbe) { $state.collectorPreProbeSubphase = 2 }
         $result = Wait-PrivateProcess $child 30 -Collect
         if ($preProbe) {
@@ -406,6 +485,7 @@ function Confirm-CollectorProbe([string] $Name, [int] $Code) {
         if ($result -ne $Code) { throw 'Collector probe failed.' }
         if ($preProbe) { $state.collectorPreProbeSubphase = 6 }
     } finally {
+        if ($preProbe) { $script:preProbeId = 0 }
         # Project only the tracked probe's already-captured numeric records.
         # Do not receive more events here: that could mask the original error.
         if ($preProbe -and $null -ne $child) {
@@ -511,9 +591,13 @@ try {
     # https://learn.microsoft.com/previous-versions/windows/desktop/krnlprov/win32-processstoptrace
     foreach ($kind in @('Start', 'Stop')) {
         $id = "cli-host-$($kind.ToLowerInvariant())"
-        $properties = 'ProcessID, ParentProcessID, TIME_CREATED'
-        if ($kind -eq 'Stop') { $properties += ', ExitStatus' }
-        $null = Register-CimIndicationEvent -Namespace root/cimv2 -Query "SELECT $properties FROM Win32_Process${kind}Trace" -SourceIdentifier $id
+        # Use the documented class subscription, eliminating WQL property
+        # projection as a variable. Raw queued indications remain runner-local;
+        # ConvertTo-ProcessEvent immediately retains only typed allowlisted data.
+        # https://learn.microsoft.com/powershell/module/cimcmdlets/register-cimindicationevent
+        # PowerShell v7.6.6 translates ClassName to SELECT * and waits for the
+        # subscription acknowledgement; no speculative readiness delay is added.
+        $null = Register-CimIndicationEvent -Namespace root/cimv2 -ClassName "Win32_Process${kind}Trace" -SourceIdentifier $id
         $subscriptions += $id
     }
     $state.collectorStarted = $true
