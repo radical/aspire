@@ -63,10 +63,13 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     $stops = @($records | Where-Object { $_.kind -eq 'stop' })
     $preProbe = $script:preProbeId -gt 0 -and $Lifecycle.hostId -eq $script:preProbeId
     # Pre-probe only: -1 unchecked, 0 checked/pass, OR of every failed predicate:
-    # 1 start count, 2 stop count, 4 parent disagreement, 8 start before window,
-    # 16 stop after window, 32 start after stop, 64 MTP/start skew >5s,
+    # 1 start count, 2 stop count, 4 RETIRED (start/stop parent agreement),
+    # 8 start before window,
+    # 16 stop after window, 32 start after stop, 64 logged start >5s after creation,
     # 128 lifecycle start after stop, 256 lifecycle exit <stop-1s,
-    # 512 lifecycle exit after window, 1024 signed exit-code disagreement.
+    # 512 lifecycle exit after window, 1024 signed exit-code disagreement,
+    # 2048 exact ETW process CreateTime disagreement (PID reuse/missing pair),
+    # 4096 creation after logged start, 8192 independent creation-witness mismatch.
     # Keep raw pre-probe IDs and timestamps private.
     $failures = 0
     if ($starts.Count -ne 1) { $failures = $failures -bor 1 }
@@ -78,11 +81,19 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     }
     $start = $starts[0]
     $stop = $stops[0]
-    if ($start.parentId -ne $stop.parentId) { $failures = $failures -bor 4 }
+    if ($start.createTicks -ne $stop.createTicks) { $failures = $failures -bor 2048 }
     if ($start.utc -lt $WindowStart) { $failures = $failures -bor 8 }
     if ($stop.utc -gt $WindowEnd) { $failures = $failures -bor 16 }
     if ($start.utc -gt $stop.utc) { $failures = $failures -bor 32 }
-    if ([math]::Abs(($Lifecycle.startedUtc - $start.utc).TotalSeconds) -gt 5) { $failures = $failures -bor 64 }
+    # Pinned MTP logs Started/HasExited:false after launch; FileLogger timestamps
+    # the entry at LogAsync. A later PID lifetime must never satisfy that witness.
+    # https://github.com/microsoft/testfx/blob/a81dff85c81f88b1cd0421619225b1037341d201/src/Platform/Microsoft.Testing.Platform/Hosts/TestHostControllersTestHost.ProcessLifecycle.cs
+    # https://github.com/microsoft/testfx/blob/a81dff85c81f88b1cd0421619225b1037341d201/src/Platform/Microsoft.Testing.Platform/Logging/FileLogger.cs
+    if ($start.utc -gt $Lifecycle.startedUtc) { $failures = $failures -bor 4096 }
+    if (($Lifecycle.startedUtc - $start.utc).TotalSeconds -gt 5) { $failures = $failures -bor 64 }
+    if ($Lifecycle.ContainsKey('nativeCreateTicks') -and $Lifecycle.nativeCreateTicks -ne $start.createTicks) {
+        $failures = $failures -bor 8192
+    }
     if ($Lifecycle.startedUtc -gt $stop.utc) { $failures = $failures -bor 128 }
     if ($Lifecycle.exitedUtc -lt $stop.utc.AddSeconds(-1)) { $failures = $failures -bor 256 }
     if ($Lifecycle.exitedUtc -gt $WindowEnd) { $failures = $failures -bor 512 }
@@ -110,6 +121,18 @@ function Read-ControllerTrace([string] $Directory) {
     return $traces[0]
 }
 
+function Read-ControlCreationWitness([string] $Text) {
+    # Private synthetic fixture line, emitted by the host itself using its native
+    # process creation time. Never project this line or its ticks into the receipt.
+    $records = [regex]::Matches($Text, '(?m)^PRIVATE_CONTROL_CREATE_TICKS:(?<ticks>[1-9]\d{0,18})\r?$')
+    if ($records.Count -ne 1 -or [regex]::Matches($Text, '(?m)^PRIVATE_CONTROL_CREATE_TICKS:').Count -ne 1) {
+        throw 'Missing or ambiguous control creation witness.'
+    }
+    $ticks = [long]::Parse($records[0].Groups['ticks'].Value, [cultureinfo]::InvariantCulture)
+    if ($ticks -gt [datetime]::MaxValue.Ticks) { throw 'Invalid control creation witness.' }
+    return $ticks
+}
+
 function Read-ControllerVerdict([string] $Text, $Lifecycle) {
     # The SAME controller's final record is distinct from both the OS host status
     # and dotnet test's aggregate status. Pinned ProcessLifecycle.cs, line 364:
@@ -131,6 +154,7 @@ function Read-ControllerVerdict([string] $Text, $Lifecycle) {
 function Test-OriginalFailureQualification($State) {
     return -not $State.syntheticControl -and $State.identityVerified -and
         $State.imageFamilyVerified -and $State.selectedProcessCoverageVerified -and
+        $State.etwMetadataVerified -and $State.etwCreationIdentityVerified -and
         $State.collectorPreProbeVerified -and $State.collectorPostProbeVerified -and
         -not $State.collectorBoundExceeded -and $State.parentStartObserved -and
         $State.mtpControllerVerdict -eq 7 -and $State.hostExitCode -eq -1 -and
@@ -179,8 +203,9 @@ function ConvertTo-PublicEvidence($State) {
             @{
                 kind = [string]$record.kind
                 processId = [uint32]$record.processId
-                parentId = [uint32]$record.parentId
-                utc = ([datetime]$record.utc).ToUniversalTime().ToString('O')
+                parentId = if ($record.kind -eq 'start') { [uint32]$record.parentId } else { $null }
+                # Full-precision OS event times/creation witnesses remain private.
+                utc = ([datetime]$record.utc).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [cultureinfo]::InvariantCulture)
                 exitCode = if ($record.kind -eq 'stop') { [int]$record.exitCode } else { $null }
             }
         }
@@ -191,7 +216,7 @@ function ConvertTo-PublicEvidence($State) {
         throw 'Unverified identity.'
     }
     return [ordered]@{
-        schema = 1
+        schema = 2
         candidateCommit = $candidate
         workflowCommit = [string]$State.workflowCommit
         runId = [long]$State.runId
@@ -212,12 +237,12 @@ function ConvertTo-PublicEvidence($State) {
         collectorPreProbeChildResult = [int]$State.collectorPreProbeChildResult
         collectorPreProbeMatchingStarts = [int]$State.collectorPreProbeMatchingStarts
         collectorPreProbeMatchingStops = [int]$State.collectorPreProbeMatchingStops
-        collectorPreProbeStopNotificationSeen = [bool]$State.collectorPreProbeStopNotificationSeen
-        collectorPreProbeStopPidMatched = [bool]$State.collectorPreProbeStopPidMatched
-        collectorPreProbeStopProjectionFailure = [int]$State.collectorPreProbeStopProjectionFailure
-        collectorPreProbeStopDrain = [int]$State.collectorPreProbeStopDrain
-        collectorPreProbeSubscriptionError = [int]$State.collectorPreProbeSubscriptionError
         collectorPreProbeCorrelationFailures = [int]$State.collectorPreProbeCorrelationFailures
+        collectorPreProbeDirectParent = [int]$State.collectorPreProbeDirectParent
+        etwStage = [int]$State.etwStage
+        etwSessionKind = [int]$State.etwSessionKind
+        etwMetadataVerified = [bool]$State.etwMetadataVerified
+        etwCreationIdentityVerified = [bool]$State.etwCreationIdentityVerified
         collectorPostProbeVerified = [bool]$State.collectorPostProbeVerified
         collectorBoundExceeded = [bool]$State.collectorBoundExceeded
         selectedProcessCoverageVerified = [bool]$State.selectedProcessCoverageVerified
@@ -269,10 +294,9 @@ $state = @{
     buildSucceeded = $false; collectorStarted = $false; collectorPreProbeVerified = $false
     collectorPreProbeSubphase = 0; collectorPreProbeChildResult = 0
     collectorPreProbeMatchingStarts = 0; collectorPreProbeMatchingStops = 0
-    collectorPreProbeStopNotificationSeen = $false; collectorPreProbeStopPidMatched = $false
-    collectorPreProbeStopProjectionFailure = 0
-    collectorPreProbeStopDrain = 0; collectorPreProbeSubscriptionError = 0
     collectorPreProbeCorrelationFailures = -1
+    collectorPreProbeDirectParent = 0
+    etwStage = 0; etwSessionKind = 0; etwMetadataVerified = $false; etwCreationIdentityVerified = $false
     collectorPostProbeVerified = $false; collectorBoundExceeded = $false
     selectedProcessCoverageVerified = $false; parentStartObserved = $false; rawTracePresent = $false
     hostId = 0; mtpStartedUtc = $null; mtpExitedUtc = $null; cancellationTerminationUtc = $null
@@ -286,105 +310,176 @@ $state = @{
     privateCanaryObserved = $false; publicCanaryAbsent = $false; controlVerified = $false
     launcherArgumentsVerified = $false; events = @()
 }
-$subscriptions = @()
+$script:etwSession = $null
+$script:etwPath = $null
+$script:etwTemplates = @{}
+$script:etwKeyword = $null
 $script:processEvents = [System.Collections.Generic.List[object]]::new()
 $script:preProbeId = 0
 $heartbeat = $null
 $canary = $null
 $public = $null
 
-function Read-UnsignedEventValue($Value, [ulong] $Maximum) {
-    # CIM declares these properties as uint32/uint64. Reject absent values and
-    # coercions (null -> 0, Boolean -> 1, fractional/string values) explicitly.
-    if ($null -eq $Value -or
-        ($Value -isnot [uint32] -and $Value -isnot [uint64] -and
-         $Value -isnot [int32] -and $Value -isnot [int64]) -or
-        $Value -lt 0 -or $Value -gt $Maximum) { throw 'Invalid numeric event property.' }
-    return [ulong]$Value
+function Read-PrivateXml([string] $Text) {
+    if ($Text.Length -gt 65536) { throw 'XML bound exceeded.' }
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($Text), $settings)
+    try {
+        $doc = [System.Xml.XmlDocument]::new()
+        $doc.XmlResolver = $null
+        $doc.Load($reader)
+        return ,$doc
+    } finally { $reader.Dispose() }
 }
 
-function ConvertTo-ProcessEvent($Item, [bool] $Stopped) {
-    $trackStop = $Stopped -and $script:preProbeId -gt 0
-    # Failure: 0 none, 1 envelope, 2 PID, 3 parent, 4 FILETIME, 5 exit status.
-    # Only existence/matching/failure kind is public, never another process's ID.
-    $stage = 1
-    $subscriptionError = $false
-    try {
-        $argsType = $Item.SourceEventArgs.GetType().FullName
-        # v7.6.6 CimIndicationWatcher.cs:218-229 maps subscription exceptions to
-        # CimIndicationEventExceptionEventArgs (Exception), NOT instance args
-        # (NewEvent). Never inspect or publish the exception payload.
-        # https://github.com/PowerShell/PowerShell/blob/v7.6.6/src/Microsoft.Management.Infrastructure.CimCmdlets/CimIndicationWatcher.cs
-        if ($argsType -ceq 'Microsoft.Management.Infrastructure.CimCmdlets.CimIndicationEventExceptionEventArgs') {
-            $subscriptionError = $true
-            if ($script:preProbeId -gt 0) {
-                # Subscription error: 0 none, 1 start subscription, 2 stop.
-                $state.collectorPreProbeSubscriptionError = if ($Stopped) { 2 } else { 1 }
-            }
-            throw 'Subscription error notification.'
+function Initialize-EtwProvider {
+    # Stage: 0 idle, 1 installed metadata, 2 session start, 3 child wait,
+    # 4 stop/flush, 5 ETL decode, 6 payload projection, 7 correlation, 8 complete.
+    $state.etwStage = 1
+    # Event 1/2 share ProcessID+CreateTime; stop supplies ExitTime/ExitCode, not
+    # parenthood. Check the installed manifest, not assumptions about its version.
+    # https://github.com/microsoft/Tx/blob/805c03848d078ba98ae3236559a5e96fff42be7d/Generated/Microsoft_Windows_Kernel_Process.cs
+    $provider = Get-WinEvent -ListProvider 'Microsoft-Windows-Kernel-Process' -ErrorAction Stop
+    if ($provider.Id -ne [guid]'22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716') { throw 'Wrong ETW provider.' }
+    $keywords = @($provider.Keywords | Where-Object { $_.Name -ceq 'WINEVENT_KEYWORD_PROCESS' })
+    if ($keywords.Count -ne 1 -or $keywords[0].Value -le 0) { throw 'Missing process keyword.' }
+    $script:etwKeyword = '0x' + ([long]$keywords[0].Value).ToString('X', [cultureinfo]::InvariantCulture)
+    foreach ($event in @($provider.Events | Where-Object { $_.Id -in @(1, 2) })) {
+        $template = Read-PrivateXml $event.Template
+        $fields = @{}
+        foreach ($field in @($template.SelectNodes('//*[local-name()="data"]'))) {
+            $name = $field.GetAttribute('name')
+            if ($fields.ContainsKey($name)) { throw 'Duplicate template field.' }
+            $fields[$name] = $field.GetAttribute('inType')
         }
-        if ($argsType -cne 'Microsoft.Management.Infrastructure.CimCmdlets.CimIndicationEventInstanceEventArgs') {
-            throw 'Invalid indication envelope.'
+        $required = @{ ProcessID = 'win:UInt32'; CreateTime = 'win:FILETIME' }
+        if ($event.Id -eq 1) { $required.ParentProcessID = 'win:UInt32' }
+        else { $required.ExitTime = 'win:FILETIME'; $required.ExitCode = 'win:UInt32' }
+        foreach ($name in $required.Keys) {
+            if ($fields[$name] -cne $required[$name]) { throw 'Unsupported ETW template.' }
         }
-        $eventData = $Item.SourceEventArgs.NewEvent
-        if ($null -eq $eventData) { throw 'Missing event envelope.' }
-        if ($trackStop) { $state.collectorPreProbeStopNotificationSeen = $true }
-        $stage = 2
-        $processId = [uint32](Read-UnsignedEventValue $eventData.ProcessID ([uint32]::MaxValue))
-        if ($trackStop -and $processId -eq $script:preProbeId) {
-            $state.collectorPreProbeStopPidMatched = $true
+        if (@($event.Keywords | Where-Object { $_.Name -ceq 'WINEVENT_KEYWORD_PROCESS' }).Count -ne 1) {
+            throw 'Unsupported event keyword.'
         }
-        $stage = 3
-        $parentId = [uint32](Read-UnsignedEventValue $eventData.ParentProcessID ([uint32]::MaxValue))
-        $stage = 4
-        $utc = [datetime]::FromFileTimeUtc([long](Read-UnsignedEventValue $eventData.TIME_CREATED ([long]::MaxValue)))
-        $stage = 5
-        $exitCode = if ($Stopped) {
-            $status = [uint32](Read-UnsignedEventValue $eventData.ExitStatus ([uint32]::MaxValue))
-            [BitConverter]::ToInt32([BitConverter]::GetBytes($status), 0)
+        if ($event.Level.Value -ne 4) { throw 'Unsupported event level.' }
+        $key = "$($event.Id)/$($event.Version)"
+        if ($script:etwTemplates.ContainsKey($key)) { throw 'Duplicate ETW template.' }
+        $script:etwTemplates[$key] = $true
+    }
+    foreach ($id in @(1, 2)) {
+        if (@($script:etwTemplates.Keys | Where-Object { $_.StartsWith("$id/") }).Count -eq 0) {
+            throw 'Missing process event template.'
+        }
+    }
+    $state.etwMetadataVerified = $true
+}
+
+function Read-EtwUInt32([string] $Text) {
+    # UInt32 may render as decimal or win:HexInt32 (for example 0xFFFFFFFF).
+    # https://learn.microsoft.com/windows/win32/wes/eventmanifestschema-outputtype-complextype
+    if ($Text -cmatch '^0x[0-9A-Fa-f]{1,8}$') {
+        return [uint32]::Parse($Text.Substring(2), [System.Globalization.NumberStyles]::AllowHexSpecifier, [cultureinfo]::InvariantCulture)
+    }
+    if ($Text -cnotmatch '^(0|[1-9]\d{0,9})$') { throw 'Invalid ETW integer.' }
+    return [uint32]::Parse($Text, [cultureinfo]::InvariantCulture)
+}
+
+function Read-EtwTime([string] $Text) {
+    # Rendered win:FILETIME example: 2026-12-09T01:02:03.1234567Z.
+    # Do not round/truncate: CreateTime is the exact process-instance identity.
+    if ($Text -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)$') {
+        throw 'Invalid ETW FILETIME.'
+    }
+    return [datetimeoffset]::Parse($Text, [cultureinfo]::InvariantCulture).UtcDateTime
+}
+
+function ConvertTo-EtwProcessEvent([string] $Xml) {
+    $doc = Read-PrivateXml $Xml
+    $ns = [System.Xml.XmlNamespaceManager]::new($doc.NameTable)
+    $ns.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
+    $system = $doc.SelectSingleNode('/e:Event/e:System', $ns)
+    if ($null -eq $system -or [guid]$system.Provider.Guid -ne [guid]'22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716') {
+        throw 'Wrong event provider.'
+    }
+    $id = Read-EtwUInt32 ($system.SelectSingleNode('e:EventID', $ns).InnerText)
+    $version = Read-EtwUInt32 ($system.SelectSingleNode('e:Version', $ns).InnerText)
+    if ($id -notin @(1, 2) -or -not $script:etwTemplates.ContainsKey("$id/$version")) {
+        throw 'Unverified event version.'
+    }
+    $data = @{}
+    foreach ($field in @($doc.SelectNodes('/e:Event/e:EventData/e:Data', $ns))) {
+        $name = $field.GetAttribute('Name')
+        if ($data.ContainsKey($name)) { throw 'Duplicate event field.' }
+        $data[$name] = $field.InnerText
+    }
+    $created = Read-EtwTime $data.CreateTime
+    $exited = if ($id -eq 2) { Read-EtwTime $data.ExitTime } else { $created }
+    if ($exited -lt $created) { throw 'Invalid process lifetime.' }
+    return @{
+        kind = if ($id -eq 1) { 'start' } else { 'stop' }
+        processId = Read-EtwUInt32 $data.ProcessID
+        createTicks = $created.Ticks
+        parentId = if ($id -eq 1) { Read-EtwUInt32 $data.ParentProcessID } else { $null }
+        utc = $exited
+        exitCode = if ($id -eq 2) {
+            [BitConverter]::ToInt32([BitConverter]::GetBytes((Read-EtwUInt32 $data.ExitCode)), 0)
         } else { $null }
-        return @{
-            kind = if ($Stopped) { 'stop' } else { 'start' }
-            processId = $processId; parentId = $parentId; utc = $utc; exitCode = $exitCode
-        }
-    } catch {
-        if ($trackStop -and -not $subscriptionError) { $state.collectorPreProbeStopProjectionFailure = $stage }
-        throw
     }
 }
 
-function Receive-ProcessEvents {
-    $tracking = $script:preProbeId -gt 0
-    $inStopDrain = $false
-    # Latest drain attempt: 0 none, 1 before stop queue, 2 in stop queue,
-    # 3 completed/no match yet, 4 completed/match seen, 5 fault before stop,
-    # 6 fault in stop. A later fault must not look like an earlier empty poll.
-    if ($tracking) { $state.collectorPreProbeStopDrain = 1 }
-    try {
-        foreach ($subscription in $subscriptions) {
-            $inStopDrain = $subscription -ceq 'cli-host-stop'
-            if ($tracking -and $inStopDrain) { $state.collectorPreProbeStopDrain = 2 }
-            if (@(Get-EventSubscriber -SourceIdentifier $subscription -ErrorAction Stop).Count -ne 1) {
-                throw 'Collector subscription missing.'
-            }
-            foreach ($item in @(Get-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue)) {
-                try {
-                    if ($script:processEvents.Count -ge 50000) {
-                        $state.collectorBoundExceeded = $true
-                        throw 'Collector bound exceeded.'
-                    }
-                    $stopped = $subscription -eq 'cli-host-stop'
-                    $script:processEvents.Add((ConvertTo-ProcessEvent $item $stopped))
-                } finally { Remove-Event -EventIdentifier $item.EventIdentifier }
-            }
-            if ($tracking -and $inStopDrain) {
-                $state.collectorPreProbeStopDrain = if ($state.collectorPreProbeStopPidMatched) { 4 } else { 3 }
-            }
-        }
-    } catch {
-        if ($tracking) { $state.collectorPreProbeStopDrain = if ($inStopDrain) { 6 } else { 5 } }
-        throw
+function Start-PrivateEtw([int] $Kind) {
+    $state.etwSessionKind = $Kind
+    $state.etwStage = 2
+    if ($null -ne $script:etwSession -or -not $state.etwMetadataVerified) { throw 'Invalid ETW state.' }
+    $script:processEvents.Clear()
+    $script:etwSession = 'aspire-cli-' + [guid]::NewGuid().ToString('N')
+    $script:etwPath = Join-Path $private "process-$Kind.etl"
+    # Direct private ETW session, non-circular and bounded. No persistent collector,
+    # public ETL/XML or global loss/killer attribution claim.
+    # https://learn.microsoft.com/windows-server/administration/windows-commands/logman-create-trace
+    $command = Start-PrivateProcess $logman @('create', 'trace', $script:etwSession,
+        '-p', '{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}', $script:etwKeyword, '4',
+        '-o', $script:etwPath, '-f', 'bin', '-max', '256', '-bs', '64', '-nb', '16', '64', '-ct', 'system', '-ets') "etw-start-$Kind"
+    if ((Wait-PrivateProcess $command 30) -ne 0) { throw 'ETW start failed.' }
+    $state.collectorStarted = $true
+}
+
+function Stop-PrivateEtw {
+    $state.etwStage = 4
+    if ($null -eq $script:etwSession) { throw 'ETW session absent.' }
+    $command = Start-PrivateProcess $logman @('stop', $script:etwSession, '-ets') "etw-stop-$($state.etwSessionKind)"
+    if ((Wait-PrivateProcess $command 30) -ne 0) { throw 'ETW flush failed.' }
+    $script:etwSession = $null
+}
+
+function Read-PrivateEtw {
+    $state.etwStage = 5
+    if ($null -ne $script:etwSession) { throw 'ETW must be flushed before decoding.' }
+    $file = Get-Item -LiteralPath $script:etwPath -ErrorAction Stop
+    if ($file.Length -ge 268435456) {
+        $state.collectorBoundExceeded = $true
+        throw 'ETL file bound exceeded.'
     }
+    if ($file.Length -le 0) { throw 'Empty ETL file.' }
+    # Only this provider's process start/stop events; raw decoded fields never
+    # leave the runner. ETL requires forward order (-Oldest).
+    # https://learn.microsoft.com/powershell/module/microsoft.powershell.diagnostics/get-winevent
+    $query = "*[System[Provider[@Guid='{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}'] and (EventID=1 or EventID=2)]]"
+    Get-WinEvent -Path $script:etwPath -Oldest -FilterXPath $query -MaxEvents 50001 -ErrorAction Stop | ForEach-Object {
+        $record = $_
+        try {
+            if ($script:processEvents.Count -ge 50000) {
+                $state.collectorBoundExceeded = $true
+                throw 'ETW record bound exceeded.'
+            }
+            $state.etwStage = 6
+            $script:processEvents.Add((ConvertTo-EtwProcessEvent $record.ToXml()))
+            $state.etwStage = 5
+        } finally { $record.Dispose() }
+    }
+    if ($script:processEvents.Count -eq 0) { throw 'No ETW process events.' }
 }
 
 function Start-PrivateProcess([string] $File, [string[]] $Arguments, [string] $Name) {
@@ -424,17 +519,10 @@ function Start-PrivateProcess([string] $File, [string[]] $Arguments, [string] $N
     }
 }
 
-function Wait-PrivateProcess($Child, [int] $TimeoutSeconds, [switch] $Collect) {
+function Wait-PrivateProcess($Child, [int] $TimeoutSeconds) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         while (-not $Child.process.WaitForExit(250)) {
-            if ($Collect) {
-                # Leave delivery marked on error; restore wait only after success.
-                $preProbeDrain = $state.collectorPreProbeSubphase -eq 2
-                if ($preProbeDrain) { $state.collectorPreProbeSubphase = 3 }
-                Receive-ProcessEvents
-                if ($preProbeDrain) { $state.collectorPreProbeSubphase = 2 }
-            }
             if ($watch.Elapsed.TotalSeconds -gt $TimeoutSeconds) { throw 'Process timed out.' }
         }
         if (-not $Child.stdout.Wait(10000) -or -not $Child.stderr.Wait(10000)) { throw 'Output capture incomplete.' }
@@ -482,7 +570,7 @@ function Confirm-CollectorProbe([string] $Name, [int] $Code) {
     $begin = [datetime]::UtcNow
     $preProbe = $Name -ceq 'before'
     $child = $null
-    # Subphase: 0 not started, 1 launch, 2 wait/capture, 3 event delivery,
+    # Subphase: 0 not started, 1 launch, 2 wait/capture, 3 ETL flush/decode,
     # 4 correlation, 5 child-result assertion, 6 complete. Child result:
     # 0 wait did not return, 1 expected, 2 unexpected. Counts: 2 means >=2.
     # These describe the unchanged probe, not the cause of a collector failure.
@@ -490,19 +578,37 @@ function Confirm-CollectorProbe([string] $Name, [int] $Code) {
         if ($preProbe) { $state.collectorPreProbeSubphase = 1 }
         $child = Start-PrivateProcess $pwsh @('-NoProfile', '-Command', "[Environment]::Exit($Code)") $Name
         if ($preProbe) { $script:preProbeId = $child.process.Id }
+        # Windows Process.StartTime uses native GetProcessTimes; capture it from
+        # the launched handle before waiting, independently of the ETW payload.
+        $nativeStart = $child.process.StartTime.ToUniversalTime()
         if ($preProbe) { $state.collectorPreProbeSubphase = 2 }
-        $result = Wait-PrivateProcess $child 30 -Collect
+        $state.etwStage = 3
+        $result = Wait-PrivateProcess $child 30
         if ($preProbe) {
             $state.collectorPreProbeChildResult = if ($result -eq $Code) { 1 } else { 2 }
             $state.collectorPreProbeSubphase = 3
         }
-        Wait-ProcessTrace $child.process.Id
+        Stop-PrivateEtw
+        Read-PrivateEtw
+        $state.etwStage = 7
         if ($preProbe) { $state.collectorPreProbeSubphase = 4 }
-        $life = @{ hostId = $child.process.Id; exitCode = $Code; startedUtc = $begin; exitedUtc = [datetime]::UtcNow }
-        $null = Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow)
+        $life = @{
+            hostId = $child.process.Id; exitCode = $Code
+            startedUtc = $nativeStart; nativeCreateTicks = $nativeStart.Ticks; exitedUtc = [datetime]::UtcNow
+        }
+        $pair = @(Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow))
+        # Direct launch only; synthetic/baseline hosts have their own launcher
+        # chain and retain the existing observed-parent-lifetime validation.
+        $parentMatches = $pair[0].parentId -eq $PID
+        if ($preProbe) {
+            # 0 unchecked, 1 captured start parent matches worker, 2 mismatch.
+            $state.collectorPreProbeDirectParent = if ($parentMatches) { 1 } else { 2 }
+        }
+        if (-not $parentMatches) { throw 'Direct probe parent not established.' }
         if ($preProbe) { $state.collectorPreProbeSubphase = 5 }
         if ($result -ne $Code) { throw 'Collector probe failed.' }
         if ($preProbe) { $state.collectorPreProbeSubphase = 6 }
+        $state.etwStage = 8
     } finally {
         if ($preProbe) { $script:preProbeId = 0 }
         # Project only the tracked probe's already-captured numeric records.
@@ -516,19 +622,6 @@ function Confirm-CollectorProbe([string] $Name, [int] $Code) {
             }).Count)
         }
     }
-}
-
-function Wait-ProcessTrace([int] $ProcessId) {
-    $deadline = [datetime]::UtcNow.AddSeconds(15)
-    do {
-        Receive-ProcessEvents
-        $starts = @($script:processEvents | Where-Object { $_.processId -eq $ProcessId -and $_.kind -eq 'start' })
-        $stops = @($script:processEvents | Where-Object { $_.processId -eq $ProcessId -and $_.kind -eq 'stop' })
-        if ($starts.Count -gt 1 -or $stops.Count -gt 1) { throw 'Ambiguous process trace.' }
-        if ($starts.Count -eq 1 -and $stops.Count -eq 1) { return }
-        Start-Sleep -Milliseconds 250
-    } while ([datetime]::UtcNow -lt $deadline)
-    throw 'Matching process start and stop not received.'
 }
 
 if ($FunctionsOnly) { return }
@@ -604,24 +697,12 @@ try {
     }
 
     $state.phase = 3
-    # Native WMI indications, not polling Win32_Process snapshots. Only numeric
-    # properties are retained. ExitStatus is uint32; reinterpret it as signed OS
-    # status (4294967295 -> -1). StopTrace does NOT identify who issued a kill.
-    # https://learn.microsoft.com/previous-versions/windows/desktop/krnlprov/win32-processstoptrace
-    foreach ($kind in @('Start', 'Stop')) {
-        $id = "cli-host-$($kind.ToLowerInvariant())"
-        # Use the documented class subscription, eliminating WQL property
-        # projection as a variable. Raw queued indications remain runner-local;
-        # ConvertTo-ProcessEvent immediately retains only typed allowlisted data.
-        # https://learn.microsoft.com/powershell/module/cimcmdlets/register-cimindicationevent
-        # PowerShell v7.6.6 translates ClassName to SELECT * and waits for the
-        # subscription acknowledgement; no speculative readiness delay is added.
-        $null = Register-CimIndicationEvent -Namespace root/cimv2 -ClassName "Win32_Process${kind}Trace" -SourceIdentifier $id
-        $subscriptions += $id
-    }
-    $state.collectorStarted = $true
+    $logman = Join-Path $env:SystemRoot 'System32/logman.exe'
+    Initialize-EtwProvider
+    Start-PrivateEtw 1
     Confirm-CollectorProbe 'before' 0
     $state.collectorPreProbeVerified = $true
+    Start-PrivateEtw 2
     $begin = [datetime]::UtcNow
     $results = Join-Path $private 'results with spaces'
     $trace = Join-Path $private 'trace with spaces'
@@ -648,6 +729,7 @@ try {
     Start-Sleep -Seconds 1
     $ended = [datetimeoffset]::UtcNow.ToString('O')
     $lines = @(
+        "PRIVATE_CONTROL_CREATE_TICKS:$([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks)"
         "$started $category DEBUG Started test host process '$PID' HasExited: False"
         $Canary
         "$ended $category DEBUG Fire OnTestHostProcessExitedAsync: ExitCode: -1"
@@ -669,7 +751,8 @@ pwsh -NoProfile -File "%~dp0control host.ps1" %*
 exit /b %ERRORLEVEL%
 '@)
         $child = Start-PrivateLauncher (Join-Path $private 'control batch.cmd') @('-TraceDirectory', $trace, '-Canary', $canary) 'control'
-        $code = Wait-PrivateProcess $child 30 -Collect
+        $state.etwStage = 3
+        $code = Wait-PrivateProcess $child 30
         if ($code -ne -1) { throw 'Control exit mismatch.' }
         $text = Read-ControllerTrace $trace
         $state.launcherArgumentsVerified = $true
@@ -695,13 +778,14 @@ exit /b %ERRORLEVEL%
             '--diagnostic-verbosity', 'Trace', '--diagnostic-output-directory', $trace)
         $child = Start-PrivateLauncher (Join-Path $candidate 'dotnet.cmd') $testArguments 'test'
         $state.baselineInvocations = 1
-        $code = Wait-PrivateProcess $child 1500 -Collect
+        $state.etwStage = 3
+        $code = Wait-PrivateProcess $child 1500
         $state.dotnetTestExitCode = $code
         if ($code -lt 0 -or $code -gt 255) { throw 'Unexpected controller status.' }
         # Execute the pinned candidate helper (8 -> 0; all other 0..255 unchanged).
         # Evidence below independently rejects zero executed tests even after remapping.
         $normalize = Start-PrivateLauncher $pwsh @('-NoProfile', '-File', (Join-Path $candidate '.github/workflows/normalize-mtp-exit-code.ps1'), '-ExitCode', "$code") 'normalize'
-        $state.normalizedDotnetTestExitCode = Wait-PrivateProcess $normalize 30 -Collect
+        $state.normalizedDotnetTestExitCode = Wait-PrivateProcess $normalize 30
         $state.phase = 4
         $expectedNormalized = if ($code -eq 8) { 0 } else { $code }
         if ($code -lt 0 -or $code -gt 255 -or $state.normalizedDotnetTestExitCode -ne $expectedNormalized) {
@@ -710,12 +794,15 @@ exit /b %ERRORLEVEL%
         $text = Read-ControllerTrace $trace
     }
 
-    Start-Sleep -Seconds 2
-    Receive-ProcessEvents
-    $end = [datetime]::UtcNow
+    # The direct post-probe ends the workload session; stop/flush before parsing.
+    # Its correlation also validates capture at the end of the workload.
+    $state.phase = 3
+    Confirm-CollectorProbe 'after' 0
+    $state.collectorPostProbeVerified = $true
     $state.rawTracePresent = $true
     $state.phase = 4
     $lifecycle = Read-HostLifecycle $text
+    if ($state.syntheticControl) { $lifecycle.nativeCreateTicks = Read-ControlCreationWitness $text }
     $state.hostId = [int]$lifecycle.hostId
     $state.mtpStartedUtc = $lifecycle.startedUtc
     $state.mtpExitedUtc = $lifecycle.exitedUtc
@@ -731,18 +818,14 @@ exit /b %ERRORLEVEL%
     # Under 10m excludes both configured 10m hang and 20m suite timeouts; require
     # the explicit warning cancellation flag as well, not merely absence of logs.
     $state.defaultMtpTimeoutExcluded = Test-DefaultMtpTimeoutExcluded $state
-    Wait-ProcessTrace $lifecycle.hostId
+    $state.etwStage = 7
     $end = [datetime]::UtcNow
     if ($verdict.utc -gt $end) { throw 'MTP verdict outside capture window.' }
     $state.events = @(Get-ProcessCorrelation $script:processEvents $lifecycle $begin $end)
+    $state.etwCreationIdentityVerified = $true
     if ($state.cancellationTerminationLogged) {
         $state.cancellationBeforeStop = $lifecycle.cancelUtc -le $state.events[1].utc
     }
-    $state.phase = 3
-    Confirm-CollectorProbe 'after' 0
-    $state.collectorPostProbeVerified = $true
-    # Recheck host and parent after draining both post-probe subscriptions too.
-    $state.events = @(Get-ProcessCorrelation $script:processEvents $lifecycle $begin ([datetime]::UtcNow))
     $state.phase = 4
     $parentStarts = @($script:processEvents | Where-Object {
         $_.processId -eq $state.events[0].parentId -and $_.kind -eq 'start'
@@ -752,11 +835,13 @@ exit /b %ERRORLEVEL%
         $_.processId -eq $state.events[0].parentId -and $_.kind -eq 'stop'
     })
     if ($parentStops.Count -gt 1 -or
-        ($parentStops.Count -eq 1 -and $parentStops[0].utc -lt $state.events[0].utc)) {
+        ($parentStops.Count -eq 1 -and ($parentStops[0].utc -lt $state.events[0].utc -or
+            ($state.parentStartObserved -and $parentStops[0].createTicks -ne $parentStarts[0].createTicks)))) {
         throw 'Ambiguous parent lifetime.'
     }
     if (-not $state.syntheticControl -and -not $state.parentStartObserved) { throw 'Missing parent start.' }
     $state.selectedProcessCoverageVerified = $true
+    $state.etwStage = 8
 
     # Exact PID-scoped default MTP crashdump filename, in this fresh private run.
     # Presence is NOT verification of dump contents, and absence is not proof that
@@ -803,9 +888,10 @@ exit /b %ERRORLEVEL%
             $null = Wait-PrivateProcess $heartbeat 30
         } catch { if ($state.phase -eq 0) { $state.phase = 3 } }
     }
-    foreach ($subscription in $subscriptions) {
-        Unregister-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue
-        Get-Event -SourceIdentifier $subscription -ErrorAction SilentlyContinue | Remove-Event -ErrorAction SilentlyContinue
+    if ($null -ne $script:etwSession) {
+        $failedStage = $state.etwStage
+        try { Stop-PrivateEtw } catch { if ($state.phase -eq 0) { $state.phase = 3 } }
+        $state.etwStage = $failedStage
     }
 }
 
