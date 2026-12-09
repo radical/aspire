@@ -35,6 +35,13 @@ OBSERVATION_LIMIT = 400
 TERMINAL_RESERVE = 20
 BANNER = "Application started."
 DCP_EXE = re.compile(r"/mywebapp1-[a-z0-9]+")
+# Other executables in the incident archive can start with an underscore.
+DCP_RESOURCE_NAME = re.compile(r"/[A-Za-z0-9_][A-Za-z0-9_-]*")
+DCP_START_MESSAGES = {"Starting Executable...": "starting_executable", "Starting process...": "starting_process"}
+DCP_RAW_FIELDS = (("stdOutFile", "out", "raw_stdout_declared"), ("stdErrFile", "err", "raw_stderr_declared"))
+DCP_MILESTONES = (*DCP_START_MESSAGES.values(), "run_running", "run_other", "https_backend",
+                  *(milestone for _, _, milestone in DCP_RAW_FIELDS))
+DCP_WINDOWS = ("before_test", "during_test", "after_test")
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,7}))?(?:Z|[+-]\d{2}:?[0-5]\d)")
 RAW_NAME = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_(out|err)")
 
@@ -399,6 +406,11 @@ class DcpEvidence:
         self.gaps = set()
         self.fixture = None
         self.closed = False
+        self.fixture_end = None
+        self.milestones = []
+        self.milestone_executable = None
+        self.milestone_ambiguous = False
+        self.milestone_incomplete = False
         self.backend = None
         self.backend_invalid = False
         self.raw_samples = []
@@ -451,6 +463,7 @@ class DcpEvidence:
                 raise ValueError("DCP controller log disappeared")
             return
         if len(logs) != 1 or (self.controller is not None and logs[0] != self.controller):
+            self.milestone_ambiguous = True
             raise ValueError("ambiguous DCP controller instance")
         self.controller = logs[0]
         # DCP writes JSON lines, e.g. Service=/mywebapp1-https with ProxyListenPort=59290.
@@ -466,22 +479,39 @@ class DcpEvidence:
             if len(batch) == LOG_LIMIT and not newline:
                 raise ValueError("oversized DCP record")
             if not live and (partial or metadata.st_size > self.offset + len(batch)):
+                self.milestone_incomplete = True
                 self.gaps.add("DCP controller log not fully captured")
             self.offset += len(complete) + len(newline)
             for line in complete.split(b"\n") if newline else ():
                 try:
                     event = json.loads(line)
                 except (ValueError, RecursionError):
+                    self.milestone_incomplete = True
                     self.gaps.add("unparseable DCP record")
                     continue
                 if not isinstance(event, dict) or not isinstance(event.get("msg"), str):
+                    self.milestone_incomplete = True
                     self.gaps.add("invalid DCP record")
                     continue
                 self.accept(event)
 
+    def note_milestone_executable(self, executable):
+        # Distinct executable names across message types make the receipt
+        # ambiguous, but must not change the existing probing/admission logic.
+        if self.milestone_executable not in (None, executable):
+            self.milestone_ambiguous = True
+        self.milestone_executable = executable
+
+    def note_milestone(self, milestone, observed):
+        if observed is None or len(self.milestones) >= OBSERVATION_LIMIT:
+            self.milestone_incomplete = True
+            return
+        self.milestones.append((milestone, observed))
+
     def accept(self, event):
         event_time = event.get("ts")
-        if timestamp(event_time) is None:
+        observed = timestamp(event_time)
+        if observed is None:
             event_time = None
         if event.get("msg") == "Service proxy started" and event.get("Service") == "/mywebapp1-https":
             if event_time is None:
@@ -496,7 +526,18 @@ class DcpEvidence:
             else:
                 self.gaps.add("unsupported HTTPS proxy address or port")
         executable = event.get("Executable")
+        start_milestone = DCP_START_MESSAGES.get(event.get("msg"))
+        if start_milestone or event.get("msg") == "Executable run changed":
+            if isinstance(executable, str) and DCP_EXE.fullmatch(executable):
+                self.note_milestone_executable(executable)
+                if start_milestone:
+                    self.note_milestone(start_milestone, observed)
+            elif (not isinstance(executable, str) or not DCP_RESOURCE_NAME.fullmatch(executable)
+                  or executable == "/mywebapp1" or executable.startswith("/mywebapp1-")):
+                self.milestone_incomplete = True
         if event.get("msg") == "New Endpoint(s) created" and event.get("ServiceName") == "mywebapp1-https":
+            if isinstance(executable, str) and DCP_EXE.fullmatch(executable):
+                self.note_milestone_executable(executable)
             # Exact incident shape, distinct from proxy/listener/Config=[] records:
             # "['/mywebapp1-qruykvws-u543gs6nm8 (Service: /mywebapp1-https, Address: localhost, Port: 28765)']"
             endpoint = re.fullmatch(
@@ -511,6 +552,7 @@ class DcpEvidence:
                 self.gaps.add("direct HTTPS backend linkage unavailable")
                 return
             backend = (executable, endpoint[2], int(endpoint[3]))
+            self.note_milestone("https_backend", observed)
             if self.backend not in (None, backend):
                 self.backend_invalid = True
                 self.gaps.add("direct HTTPS backend linkage changed")
@@ -523,6 +565,7 @@ class DcpEvidence:
             self.gaps.add("unsupported mywebapp1 executable name")
             return
         if self.executable not in (None, executable):
+            self.milestone_ambiguous = True
             raise ValueError("ambiguous mywebapp1 executable")
         self.executable = executable
         if event_time is None:
@@ -531,27 +574,38 @@ class DcpEvidence:
         info = str(event.get("CurrentRunInfo"))
         run = re.search(r"\{exeState=([A-Za-z]+), pid=([0-9]{1,10}|\(null\)),", info)
         if not run:
+            self.milestone_incomplete = True
             self.gaps.add("unsupported CurrentRunInfo format")
             self.run = {}
             return
         self.run = {"state": run[1], "pid": int(run[2]) if run[2].isdigit() else None}
         self.record("dcp_executable", resource=executable, event_time=event_time, **self.run)
+        if run.start() != 0 or (run[1] == "Running" and not self.run["pid"]):
+            self.milestone_incomplete = True
+        else:
+            self.note_milestone("run_running" if run[1] == "Running" else "run_other", observed)
         if self.run["state"] == "Running":
             if not self.run["pid"]:
                 self.gaps.add("missing PID for running mywebapp1 executable")
                 return
             if self.running_pid not in (None, self.run["pid"]):
+                self.milestone_ambiguous = True
                 raise ValueError("ambiguous mywebapp1 process run")
             if self.running_pid is None:
                 # DCP can report Running just before xUnit enters the test method.
                 self.probe_after = time.monotonic() + POLL_INTERVAL
             self.running_pid = self.run["pid"]
-        for field, stream_name in (("stdOutFile", "out"), ("stdErrFile", "err")):
+        for field, stream_name, milestone in DCP_RAW_FIELDS:
             value = re.search(rf", {field}=([^,]+),", info)
+            if value is None and run[1] == "Running":
+                self.milestone_incomplete = True
             if value and value[1] not in ("(empty)", "(null)"):
                 if stream_name in self.raw and self.raw[stream_name] != value[1]:
+                    self.milestone_ambiguous = True
                     raise ValueError("ambiguous mywebapp1 raw stream path")
                 self.raw[stream_name] = value[1]
+                if run.start() == 0:
+                    self.note_milestone(milestone, observed)
 
     def collect(self, live):
         if self.closed:
@@ -572,6 +626,7 @@ class DcpEvidence:
             self.read_controller(False)
             live = False
             self.closed = True
+            self.fixture_end = timestamp(terminal["observed"])
             self.record("fixture_closed", observed_shutdown=terminal["observed"])
         ports = {port for _, port in self.endpoints}
         if len(ports) > 1:
@@ -671,6 +726,7 @@ class DcpEvidence:
             self.gaps.add(redact(str(error)))
         except (OSError, RecursionError, subprocess.TimeoutExpired) as error:
             # Lack of diagnostic evidence must not interrupt the running test.
+            self.milestone_incomplete = True
             self.gaps.add(f"{type(error).__name__}: {redact(str(error))}")
 
     def correlate_probes(self, trx):
@@ -714,6 +770,30 @@ class DcpEvidence:
                     address["in_window_state"] = "transport_indeterminate"
         return by_address, correlated_in_test
 
+    def summarize_milestones(self, trx):
+        if self.milestone_ambiguous or self.invalid:
+            return {"scope": "ambiguous" if self.milestone_ambiguous else "invalid", "windows": {}}
+        fixture_start = timestamp(self.fixture.get("observed")) if self.fixture else None
+        start, end = timestamp(trx.get("startTime")), timestamp(trx.get("endTime"))
+        if (fixture_start is None or trx.get("error") or start is None or end is None or start >= end
+                or fixture_start > end or (self.fixture_end is not None and self.fixture_end < start)):
+            return {"scope": "incomplete", "windows": {}}
+        complete = self.closed and self.offset and not self.milestone_incomplete and not self.backend_invalid
+        windows = {}
+        # Timestamp the record, not when the collector reads it. An after-test
+        # lifecycle record must not replace a Running record from the window.
+        for milestone, observed in self.milestones:
+            if observed < fixture_start or (self.fixture_end is not None and observed > self.fixture_end):
+                complete = False
+                continue
+            if milestone == "https_backend" and self.backend_invalid:
+                continue
+            window = "before_test" if observed < start else "after_test" if observed > end else "during_test"
+            windows.setdefault(milestone, set()).add(window)
+        return {"scope": "verified" if complete else "incomplete", "windows": {
+            milestone: [window for window in DCP_WINDOWS if window in observed]
+            for milestone, observed in windows.items()}}
+
     def finish(self, forwarded, truncated, invalid_encoding, trx):
         self.observe(live=False)
         https_by_address, correlated_in_test = self.correlate_probes(trx)
@@ -746,6 +826,7 @@ class DcpEvidence:
             "capture_limited": "diagnostic observation limit reached" in self.gaps,
             "raw_streams_observed": sorted(self.captured),
             "raw_streams_sampled_during_test": sorted(raw_during_test),
+            "dcp_milestones": self.summarize_milestones(trx),
             "https_by_address": https_by_address,
             "sink": forwarded,
             "gap_count": len(self.gaps),
@@ -827,30 +908,44 @@ def retain_trx(source, target):
 
 
 def retain_forwarded(source, target, trx):
-    if not source.is_file() or source.stat().st_size > 80 * 1024:
-        return {"error": "sink trace missing or exceeds bounded overlay output"}, False, False
+    if not source.is_file():
+        return {"error": "sink trace missing or exceeds bounded overlay output", "failure_reason": "missing"}, False, False
+    if source.stat().st_size > 80 * 1024:
+        return {"error": "sink trace missing or exceeds bounded overlay output", "failure_reason": "oversized"}, False, False
     with source.open("rb") as stream:
         text, truncated, invalid = bounded_text(stream, 80 * 1024)
+
+    def failure(reason):
+        # Preserve the parser's admission checks. A truncated bounded read can
+        # also fail a later parse or lifetime check; keep the upstream reason.
+        return {"error": "sink trace unavailable or incomplete",
+                "failure_reason": "truncated" if truncated else "malformed" if invalid else reason}, truncated, invalid
+
     try:
         events = [json.loads(line) for line in text.splitlines()]
     except (ValueError, RecursionError):
-        return {"error": "invalid sink trace"}, truncated, invalid
+        return failure("malformed")
     if any(not isinstance(event, dict) or not isinstance(event.get("kind"), str)
            or event.get("content") is not None and not isinstance(event["content"], str) for event in events):
-        return {"error": "invalid sink trace record"}, truncated, invalid
+        return failure("malformed")
     start, end = timestamp(trx.get("startTime")), timestamp(trx.get("endTime"))
     if not start or not end or start >= end:
-        return {"error": "test window unavailable"}, truncated, invalid
+        return failure("test_window_unavailable")
+    if any(event.get("truncated") for event in events):
+        return failure("truncated")
     if (not events or events[0].get("kind") != "provider_opened"
             or events[0].get("content") != "mywebapp1"
-            or any(timestamp(event.get("observed")) is None or event.get("truncated") for event in events)
-            or len([event for event in events if event.get("kind") == "provider_opened"]) != 1
-            or len([event for event in events if event.get("kind") == "provider_closed"]) != 1
-            or any(event["kind"] not in ("provider_opened", "line", "provider_closed") for event in events)
-            or [timestamp(event["observed"]) for event in events] != sorted(timestamp(event["observed"]) for event in events)
-            or events[-1]["kind"] != "provider_closed"):
-        return {"error": "sink trace incomplete, ambiguous or truncated"}, truncated, invalid
-    in_window = [event for event in events if start <= timestamp(event["observed"]) <= end]
+            or sum(event["kind"] == "provider_opened" for event in events) != 1):
+        return failure("invalid_open")
+    if events[-1]["kind"] != "provider_closed" or sum(event["kind"] == "provider_closed" for event in events) != 1:
+        return failure("invalid_close")
+    observed_times = [timestamp(event.get("observed")) for event in events]
+    if (None in observed_times
+            or any(event["kind"] not in ("provider_opened", "line", "provider_closed") for event in events)):
+        return failure("malformed")
+    if observed_times != sorted(observed_times):
+        return failure("invalid_order")
+    in_window = [event for event, observed in zip(events, observed_times) if start <= observed <= end]
     for event in events:
         if isinstance(event.get("content"), str):
             event["content"] = redact(event["content"])
@@ -905,6 +1000,22 @@ def public_listener(value):
         item is not None for row in result["ancestry"] for item in row) else None
 
 
+def public_milestones(summary):
+    data = summary.get("dcp_milestones")
+    if not isinstance(data, dict):
+        return {"scope": "incomplete", "windows": {}}
+    scope = data.get("scope")
+    if scope in ("invalid", "ambiguous"):
+        return {"scope": scope, "windows": {}}
+    windows = data.get("windows")
+    if summary.get("scope_verified") is not True or scope not in ("verified", "incomplete") or not isinstance(windows, dict):
+        return {"scope": "incomplete", "windows": {}}
+    return {"scope": scope, "windows": {
+        milestone: retained for milestone in DCP_MILESTONES
+        if isinstance(values := windows.get(milestone), list)
+        and (retained := [window for window in DCP_WINDOWS if window in values])}}
+
+
 def public_diagnostics(summary):
     # No recursive copying/redaction: unknown keys, messages, paths, payloads and
     # arbitrary marker fields are excluded even if they look like safe text.
@@ -948,6 +1059,8 @@ def public_diagnostics(summary):
         retained[family] = item
     sink = summary.get("sink")
     sink = sink if isinstance(sink, dict) else {}
+    available = not sink.get("error") and bool(sink)
+    reason = sink.get("failure_reason")
     return {"schema": 2, "fixture_observed": summary.get("fixture_observed") is True,
             "scope_verified": summary.get("scope_verified") is True,
             "fixture_shutdown_observed": summary.get("fixture_shutdown_observed") is True,
@@ -957,8 +1070,12 @@ def public_diagnostics(summary):
                                     if kind in summary.get("raw_streams_observed", [])],
             "raw_streams_sampled_during_test": [kind for kind in ("out", "err")
                                              if kind in summary.get("raw_streams_sampled_during_test", [])],
+            "dcp_milestones": public_milestones(summary),
             "https_by_address": retained,
-            "sink": {"available": not sink.get("error") and bool(sink),
+            "sink": {"available": available,
+                     "failure_reason": None if available else reason if reason in (
+                         "missing", "oversized", "malformed", "truncated", "invalid_open",
+                         "invalid_close", "invalid_order", "test_window_unavailable") else "unknown",
                      "provider_lifetime_spans_test": sink.get("provider_lifetime_spans_test") is True,
                      "records": public_number(sink.get("records"), 258),
                      "records_during_test": public_number(sink.get("records_during_test"), 258),

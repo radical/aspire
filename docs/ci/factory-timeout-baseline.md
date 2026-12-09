@@ -167,14 +167,37 @@ An out-of-window control distinguishes successful diagnostic probing from
 transport/no sample; it never changes the target outcome or qualifies as
 in-window timeout evidence.
 
+`status.json` also reports `dcp_milestones` independently of TLS probing.
+The collector recognizes the selected executable's `Starting Executable...`,
+`Starting process...`, and `Executable run changed` records, the validated HTTPS
+backend mapping, and stdout/stderr path declarations. These are observations
+of records, not proof of successful process creation, a listening app, or
+delivery through the log pipeline. `run_other` reports a parsed state other
+than `Running`; it is not a startup failure signal. Compare declarations with
+`raw_streams_observed` to see which streams were actually captured.
+
+Each recorded milestone has one or more `before_test`, `during_test`, or
+`after_test` labels, based on the record timestamp within the fixture lifetime
+and its relation to the exact TRX window. A later shutdown record does not
+replace earlier evidence. In `verified` scope an omitted milestone has no
+matching record in the bounded controller scan, not evidence that the event
+didn't occur. `incomplete` scope may retain individually attributable records
+but does not support even a no-matching-record conclusion. `invalid` or
+`ambiguous` scope suppresses all milestones.
+
+For an unavailable sink, `sink.failure_reason` distinguishes `missing`,
+`oversized`, `malformed`, `truncated`, `invalid_open`, `invalid_close`,
+`invalid_order`, `test_window_unavailable`, and `unknown` (no typed parse
+result). It does not change sink admission or imply a subscription state.
+
 Artifacts are isolated by matrix index and expire after seven days:
 
 - `runner.json` and `overlay.json`: bounded allowlisted runner/source identities.
 - `result.json`: allowlisted classification, numeric project counters, exact
   target timestamps/outcome, and independent launcher exit.
-- `status.json`: bounded marker/status observations, per-address window
-  counters and typed before/after positive listener proofs. It explicitly
-  leaves forwarder/waiter subscriptions unknown.
+- `status.json`: bounded marker/status observations, typed DCP and sink
+  evidence, per-address window counters, and typed before/after positive
+  listener proofs. It explicitly leaves forwarder/waiter subscriptions unknown.
 
 Only these four explicit files are uploaded. No launcher/TRX/sink/raw tails,
 stacks, error strings, URLs, bodies or arbitrary payloads are public—even

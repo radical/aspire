@@ -388,6 +388,137 @@ class CollectorTests(unittest.TestCase):
         evidence.mkdir()
         return collector.DcpEvidence(dcp, evidence, self.folder)
 
+    def replay_dcp(self, records, *, tail="", second_controller=False, shutdown="2026-12-05T00:10:40Z"):
+        observer = self.observer()
+        marker = {"entryPoint": "Projects.TestingAppHost1_AppHost", "processId": 123,
+                  "instance": "a" * 32, "observed": "2026-12-05T00:09:30Z"}
+        (observer.folder.parent / "fixture.json").write_text(json.dumps(marker))
+        (observer.folder.parent / "fixture-ended.json").write_text(json.dumps(
+            {**marker, "observed": shutdown}))
+        (observer.folder / "target-run-controllers-1.log").write_text(
+            "".join(json.dumps(event) + "\n" for event in records) + tail)
+        if second_controller:
+            (observer.folder / "other-run-controllers-1.log").write_text("{}\n")
+        details = self.select(project_trx("Failed"))
+        forwarded, truncated, invalid = collector.retain_forwarded(
+            self.folder / "missing-sink.jsonl", self.folder / "retained.jsonl", details)
+        self.assertEqual("incomplete", observer.finish(forwarded, truncated, invalid, details))
+        self.assertEqual("reproduced_banner_timeout", collector.classify(details))
+        return collector.public_diagnostics(observer.status_summary)
+
+    def test_proxy_only_timeout_reports_no_matching_milestones_in_verified_scope(self):
+        records = [{"msg": "Service proxy started", "Service": "/mywebapp1-https",
+                    "ProxyListenAddress": address, "ProxyListenPort": 443, "ts": START}
+                   for address in ("127.0.0.1", "::1")]
+        records.append({"msg": "Starting Executable...", "Executable": "/other-app", "ts": START})
+        public = self.replay_dcp(records)
+        self.assertEqual({"scope": "verified", "windows": {}}, public["dcp_milestones"])
+        self.assertEqual("missing", public["sink"]["failure_reason"])
+        self.assertEqual(1, public["gap_count"])
+        self.assertEqual([], public["raw_streams_observed"])
+        for endpoint in public["https_by_address"].values():
+            self.assertEqual({"in_window_state": "not_sampled", "attempts_by_window": {}}, endpoint)
+
+    def test_unidentified_lifecycle_milestones_make_proxy_only_scope_incomplete(self):
+        proxy = {"msg": "Service proxy started", "Service": "/mywebapp1-https",
+                 "ProxyListenAddress": "127.0.0.1", "ProxyListenPort": 443, "ts": START}
+        for msg, identity in (
+            ("Starting Executable...", {}),
+            ("Starting process...", {"Executable": {"name": "private-value"}}),
+            ("Executable run changed", {"Executable": "/"}),
+            ("Executable run changed", {"Executable": ""}),
+        ):
+            with self.subTest(msg=msg, identity=identity):
+                public = self.replay_dcp([proxy, {"msg": msg, "ts": START, **identity}])
+                shutil.rmtree(self.folder / "scope")
+                shutil.rmtree(self.folder / "evidence")
+                self.assertEqual({"scope": "incomplete", "windows": {}}, public["dcp_milestones"])
+                self.assertTrue(public["scope_verified"])
+                self.assertEqual(1, public["gap_count"])
+
+    def test_selected_incident_milestones_survive_without_tls_and_keep_their_windows(self):
+        executable = "/mywebapp1-abc123"
+        raw = self.folder / "aspire-dcp-test"
+        raw.mkdir()
+        stdout = raw / "00000000-0000-0000-0000-000000000000_out"
+        stderr = raw / "00000000-0000-0000-0000-000000000000_err"
+        stdout.write_text("private-payload")
+        events = [
+            {"msg": "Starting Executable...", "ts": "2026-12-05T00:09:34Z", "Executable": executable},
+            {"msg": "Starting process...", "ts": START, "Executable": executable,
+             "Cmd": "private-command", "Args": ["private-argument"]},
+            {"msg": "Starting Executable...", "ts": START, "Executable": "/_other_exe"},
+            {"msg": "Starting process...", "ts": START, "Executable": "/_other_exe"},
+            {"msg": "Executable run changed", "ts": START, "Executable": "/_other_exe",
+             "CurrentRunInfo": "invalid unrelated payload"},
+            {"msg": "Executable run changed", "ts": "2026-12-05T00:09:40Z", "Executable": executable,
+             "CurrentRunInfo": f"{{exeState=Running, pid=123, executionID=private-id, exitCode=(null), "
+             f"startupTimestamp=(empty), finishTimestamp=(empty), stdOutFile={stdout}, stdErrFile={stderr}, "
+             "terminalSocketPath=(empty), healthProbeResults=[], healthProbesEnabled=false, "
+             "stopAttemptInitiated=false, startupStage=(empty), startResults=(empty)}"},
+            {"msg": "New Endpoint(s) created", "ts": "2026-12-05T00:09:41Z",
+             "ServiceName": "mywebapp1-https", "Executable": executable, "Workload": executable,
+             "Endpoints": "['/mywebapp1-abc123-endpoint (Service: /mywebapp1-https, Address: localhost, Port: 54321)']"},
+            {"msg": "Executable run changed", "ts": "2026-12-05T00:10:39Z", "Executable": executable,
+             "CurrentRunInfo": "{exeState=Finished, pid=(null), stdOutFile=(empty), stdErrFile=(empty), other=value}"},
+        ]
+        public = self.replay_dcp(events)
+        self.assertEqual({"scope": "verified", "windows": {
+            "starting_executable": ["before_test"], "starting_process": ["during_test"],
+            "run_running": ["during_test"], "run_other": ["after_test"], "https_backend": ["during_test"],
+            "raw_stdout_declared": ["during_test"], "raw_stderr_declared": ["during_test"],
+        }}, public["dcp_milestones"])
+        self.assertEqual(["out"], public["raw_streams_observed"])
+        encoded = json.dumps(public)
+        for private in ("private-", str(raw), executable, "54321", "Finished"):
+            self.assertNotIn(private, encoded)
+
+    def test_milestone_scope_does_not_treat_partial_or_conflicting_records_as_absence(self):
+        event = {"msg": "Starting Executable...", "ts": START, "Executable": "/mywebapp1-abc123"}
+        for records, options, expected in (
+            ([event], {"tail": '{"msg":'}, {"scope": "incomplete",
+                                            "windows": {"starting_executable": ["during_test"]}}),
+            ([{**event, "ts": "2026-12-05T00:10:41Z"}], {}, {"scope": "incomplete", "windows": {}}),
+            ([{**event, "ts": "invalid"}], {}, {"scope": "incomplete", "windows": {}}),
+            ([event], {"shutdown": "2026-12-05T00:09:29Z"}, {"scope": "invalid", "windows": {}}),
+            ([event, {**event, "Executable": "/mywebapp1-other"}], {}, {"scope": "ambiguous", "windows": {}}),
+            ([event, {"msg": "Executable run changed", "ts": START, "Executable": "/mywebapp1-other",
+                      "CurrentRunInfo": "invalid payload"}], {}, {"scope": "ambiguous", "windows": {}}),
+            ([event, {"msg": "New Endpoint(s) created", "ts": START, "Executable": "/mywebapp1-other",
+                      "ServiceName": "mywebapp1-https", "Endpoints": "invalid payload"}],
+             {}, {"scope": "ambiguous", "windows": {}}),
+            ([event], {"second_controller": True}, {"scope": "ambiguous", "windows": {}}),
+        ):
+            with self.subTest(expected=expected, options=options):
+                public = self.replay_dcp(records, **options)
+                shutil.rmtree(self.folder / "scope")
+                shutil.rmtree(self.folder / "evidence")
+                self.assertEqual(expected, public["dcp_milestones"])
+
+    def test_sink_receipt_reports_typed_parse_failure_without_changing_availability(self):
+        source = self.folder / "sink.jsonl"
+        opening = {"observed": START, "kind": "provider_opened", "content": "mywebapp1"}
+        closing = {"observed": END, "kind": "provider_closed", "content": ""}
+        for data, reason in (
+            (b"x" * (80 * 1024 + 1), "oversized"),
+            (b'{"private-error":\n', "malformed"),
+            (b"\xff\n", "malformed"),
+            ([opening, {**closing, "truncated": True}], "truncated"),
+            ([{**opening, "content": "private-resource"}, closing], "invalid_open"),
+            ([opening], "invalid_close"),
+            ([opening, {**opening, "kind": "line"}, {**closing, "observed": "2026-12-05T00:09:30Z"}],
+             "invalid_order"),
+            ([opening, closing], None),
+        ):
+            with self.subTest(reason=reason):
+                source.write_bytes(data if isinstance(data, bytes) else
+                                   "".join(json.dumps(event) + "\n" for event in data).encode())
+                result, _, _ = collector.retain_forwarded(
+                    source, self.folder / "retained.jsonl", {"startTime": START, "endTime": END})
+                sink = collector.public_diagnostics({"sink": result})["sink"]
+                self.assertEqual((reason is None, reason), (sink["available"], sink["failure_reason"]))
+                self.assertNotIn("private-", json.dumps(sink))
+
     def test_unrelated_controllers_are_never_probed_without_fixture_marker(self):
         observer = self.observer()
         (observer.folder / "other-run-controllers-1.log").write_text(json.dumps({
@@ -520,10 +651,14 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual("reproduced_banner_timeout", receipt["sample"])
         self.assertEqual("incomplete", receipt["diagnostic_evidence"])
         self.assertEqual({"result.json", "status.json"}, {path.name for path in (self.folder / "evidence").iterdir()})
+        status = json.loads((self.folder / "evidence/status.json").read_text())
+        self.assertEqual({"scope": "incomplete", "windows": {}}, status["dcp_milestones"])
+        self.assertEqual("missing", status["sink"]["failure_reason"])
         self.assertFalse((self.folder / "baseline-scratch").exists())
         self.assertFalse((self.folder / "incident/testresults").exists())
-        run = self.run_workflow_collector(receipt, native_exit=2)
+        run = self.run_workflow_collector(receipt, native_exit=2, status_data=json.dumps(status))
         self.assertEqual(2, run.returncode, run.stderr)
+        self.assertEqual(status, json.loads((self.folder / "evidence/status.json").read_text()))
         retained = json.loads((self.folder / "evidence/result.json").read_text())
         self.assertEqual("non_sample", retained["sample"])
         self.assertEqual("reproduced_banner_timeout", retained["workload_sample"])
@@ -922,7 +1057,10 @@ class CollectorTests(unittest.TestCase):
             "fixture_observed": True, "scope_verified": False, "fixture_shutdown_observed": True,
             "gap_count": 1, "raw_streams_observed": ["out", "err", payload],
             "marker": {"content": payload}, "gaps": [payload],
-            "sink": {"records": 2, "records_during_test": 0, "content": payload, "error": payload},
+            "sink": {"records": 2, "records_during_test": 0, "content": payload,
+                     "error": payload, "failure_reason": payload},
+            "dcp_milestones": {"scope": "verified", "windows": {"run_running": ["during_test", payload],
+                                                                 payload: ["during_test"]}},
             "https_by_address": {
                 "127.0.0.1": {"in_window_state": "confirmed_attributable_response",
                              "attempts_by_window": {"during_test": 1, payload: 100},
@@ -939,6 +1077,10 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual("transport_indeterminate", public["https_by_address"]["ipv4_loopback"]["in_window_state"])
         self.assertFalse(public["scope_verified"])
         self.assertNotIn("first_confirmed_response", public["https_by_address"]["ipv4_loopback"])
+        self.assertEqual({"scope": "incomplete", "windows": {}}, public["dcp_milestones"])
+        self.assertEqual("unknown", public["sink"]["failure_reason"])
+        scoped = collector.public_diagnostics({**summary, "scope_verified": True})
+        self.assertEqual({"scope": "verified", "windows": {"run_running": ["during_test"]}}, scoped["dcp_milestones"])
 
     def test_linux_proc_inputs_enforce_bounded_reads_and_directories(self):
         path = self.folder / "bounded-proc"
