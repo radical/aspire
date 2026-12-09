@@ -1,0 +1,138 @@
+# Branch-only diagnostic for #22953, not a test fix or a filtered-test reproduction.
+# Registered on radical/aspire at e0f8250a7f92c57bc4252f1c3f3314907a7b033a.
+name: Windows CLI host diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run synthetic first; review its JSON before dispatching baseline
+        type: choice
+        options: [synthetic, baseline]
+        default: synthetic
+        required: true
+      runner_count:
+        description: Fresh baseline runners (1-250); synthetic requires exactly 1
+        type: number
+        default: 1
+        required: true
+
+permissions: {}
+
+jobs:
+  configure:
+    if: >-
+      github.repository == 'radical/aspire' &&
+      github.ref == 'refs/heads/windows-test-host-crash' &&
+      github.workflow_ref == 'radical/aspire/.github/workflows/reproduce-flaky-tests-worker-validation.yml@refs/heads/windows-test-host-crash'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      mode: ${{ steps.matrix.outputs.mode }}
+    steps:
+      - id: matrix
+        shell: pwsh
+        env:
+          WORKER_MODE: ${{ inputs.mode == 'synthetic' && 'synthetic' || inputs.mode == 'baseline' && 'baseline' || 'invalid' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            # Never put raw dispatch inputs in env/run expressions: the runner logs
+            # them BEFORE this script runs. REST inputs are an object; event inputs
+            # can be strings. Accept only bounded numeric or canonical integer values.
+            # https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event
+            $eventData = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $value = $eventData.inputs.runner_count
+            if ($value -is [string]) {
+              if ($value -cnotmatch '^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|250)$') { throw 'Invalid count.' }
+              $count = [int]$value
+            } elseif ($value -is [long] -or $value -is [double] -or $value -is [decimal]) {
+              if ($value -lt 1 -or $value -gt 250 -or $value -ne [math]::Truncate($value)) { throw 'Invalid count.' }
+              $count = [int]$value
+            } else { throw 'Invalid count.' }
+            if ($env:WORKER_MODE -cnotin @('synthetic', 'baseline') -or
+                ($env:WORKER_MODE -ceq 'synthetic' -and $count -ne 1)) { throw 'Invalid mode.' }
+            $matrix = @{ leg = @(1..$count) } | ConvertTo-Json -Compress
+            "matrix=$matrix" >> $env:GITHUB_OUTPUT
+            "mode=$env:WORKER_MODE" >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Host 'Invalid diagnostic configuration.'
+            exit 1
+          }
+
+  diagnose:
+    name: "${{ needs.configure.outputs.mode == 'synthetic' && 'Synthetic control - NOT reproduction' || 'Full CLI baseline' }} (${{ matrix.leg }})"
+    needs: configure
+    if: >-
+      github.repository == 'radical/aspire' &&
+      github.ref == 'refs/heads/windows-test-host-crash'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.configure.outputs.matrix) }}
+    env:
+      WORKER_MODE: ${{ needs.configure.outputs.mode }}
+      WORKER_LEG: ${{ matrix.leg }}
+      WORKER_SHA: ${{ github.workflow_sha }}
+      WORKER_REF: ${{ github.workflow_ref }}
+      MSBUILDTERMINALLOGGER: 'false'
+    steps:
+      - name: Capture privately and publish only typed evidence
+        id: capture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          try {
+            if ($env:WORKER_SHA -cnotmatch '^[a-f0-9]{40}$' -or
+                $env:GITHUB_REPOSITORY -cne 'radical/aspire' -or
+                $env:GITHUB_REF -cne 'refs/heads/windows-test-host-crash' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_DEBUG -eq '1') { throw 'Invalid worker.' }
+            $private = Join-Path $env:RUNNER_TEMP 'windows-cli-private'
+            if (Test-Path $private) { throw 'Private directory already exists.' }
+            $null = New-Item -ItemType Directory $private
+            $env:GIT_TERMINAL_PROMPT = '0'
+            # Public exact-SHA fetches use no credential helper or auth header.
+            # Unlike checkout, ALL git output stays private, including paths/errors.
+            foreach ($item in @(
+                @{ path = 'worker'; sha = $env:WORKER_SHA },
+                @{ path = 'candidate'; sha = 'ccf6cd3500d4f883bf35f8aaaa239b911a452f73' })) {
+              $log = Join-Path $private "$($item.path)-checkout.log"
+              & git --no-pager -c credential.helper= init $item.path *> $log
+              if ($LASTEXITCODE -ne 0) { throw 'Git init failed.' }
+              & git --no-pager -c credential.helper= -C $item.path fetch --depth=1 https://github.com/radical/aspire.git $item.sha *>> $log
+              if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed.' }
+              & git --no-pager -c credential.helper= -C $item.path checkout --detach $item.sha *>> $log
+              if ($LASTEXITCODE -ne 0) { throw 'Git checkout failed.' }
+              $head = & git --no-pager -C $item.path rev-parse HEAD 2>> $log
+              if ($LASTEXITCODE -ne 0 -or $head -cne $item.sha) { throw 'Wrong Git identity.' }
+            }
+            & ./worker/.github/workflows/windows-cli-host-diagnostic.ps1
+          } catch {
+            Write-Host 'Diagnostic worker could not complete. No raw diagnostics will be published.'
+            exit 1
+          }
+
+      # No wildcard, testresults, archive, dump, ETL, trace, or raw-log upload.
+      - name: Upload single sanitized receipt
+        id: upload
+        if: ${{ always() && steps.capture.outputs.receipt_ready == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-cli-${{ needs.configure.outputs.mode }}-${{ matrix.leg }}
+          path: windows-cli-public/evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+      # GitHub's own runner metadata/shell paths are not private diagnostics.
+      # The only exposed data from this worker is the typed receipt. At this pin,
+      # a single relative upload path is logged as given; resolved paths are debug
+      # logging (debug runs are rejected). Upload failure cannot lose the receipt.
+      - name: Typed console fallback if upload fails
+        if: ${{ always() && steps.capture.outputs.receipt_ready == 'true' && steps.upload.outcome != 'success' }}
+        shell: pwsh
+        env:
+          SAFE_RECEIPT: ${{ steps.capture.outputs.receipt_json }}
+        run: Write-Host $env:SAFE_RECEIPT
