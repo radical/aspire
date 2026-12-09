@@ -57,12 +57,21 @@ function Read-HostLifecycle([string] $Text) {
     }
 }
 
-function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [datetime] $WindowEnd) {
+function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [datetime] $WindowEnd, [string] $ProbePrefix) {
     $records = @($Events | Where-Object { $_.processId -eq $Lifecycle.hostId })
     $starts = @($records | Where-Object { $_.kind -eq 'start' })
     $stops = @($records | Where-Object { $_.kind -eq 'stop' })
-    $preProbe = $script:preProbeId -gt 0 -and $Lifecycle.hostId -eq $script:preProbeId
-    # Pre-probe only: -1 unchecked, 0 checked/pass, OR of every failed predicate:
+    if ($ProbePrefix -ceq 'collectorPostProbe') {
+        # Compare exact native creation identity for diagnostics only. PID reuse
+        # still fails the unchanged all-record cardinality check below.
+        $state.collectorPostProbeWitnessMatchingStarts = [math]::Min(2, @($starts | Where-Object {
+            $_.createTicks -eq $Lifecycle.nativeCreateTicks
+        }).Count)
+        $state.collectorPostProbeWitnessMatchingStops = [math]::Min(2, @($stops | Where-Object {
+            $_.createTicks -eq $Lifecycle.nativeCreateTicks
+        }).Count)
+    }
+    # Direct probes only: -1 unchecked, 0 checked/pass, OR of failed predicates:
     # 1 start count, 2 stop count, 4 RETIRED (start/stop parent agreement),
     # 8 start before window,
     # 16 stop after window, 32 start after stop, 64 logged start >5s after creation,
@@ -70,13 +79,14 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     # 512 lifecycle exit after window, 1024 signed exit-code disagreement,
     # 2048 exact ETW process CreateTime disagreement (PID reuse/missing pair),
     # 4096 creation after logged start, 8192 independent creation-witness mismatch.
-    # Keep raw pre-probe IDs and timestamps private.
+    # With ambiguous counts, only the count predicates are evaluated. Keep probe
+    # IDs and timestamps private.
     $failures = 0
     if ($starts.Count -ne 1) { $failures = $failures -bor 1 }
     if ($stops.Count -ne 1) { $failures = $failures -bor 2 }
     # Multiple starts/stops mean PID reuse, duplicate delivery, or ambiguous coverage.
     if ($failures -ne 0) {
-        if ($preProbe) { $state.collectorPreProbeCorrelationFailures = $failures }
+        if ($ProbePrefix) { $state["${ProbePrefix}CorrelationFailures"] = $failures }
         throw 'Ambiguous process.'
     }
     $start = $starts[0]
@@ -98,7 +108,7 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     if ($Lifecycle.exitedUtc -lt $stop.utc.AddSeconds(-1)) { $failures = $failures -bor 256 }
     if ($Lifecycle.exitedUtc -gt $WindowEnd) { $failures = $failures -bor 512 }
     if ($Lifecycle.exitCode -ne $stop.exitCode) { $failures = $failures -bor 1024 }
-    if ($preProbe) { $state.collectorPreProbeCorrelationFailures = $failures }
+    if ($ProbePrefix) { $state["${ProbePrefix}CorrelationFailures"] = $failures }
     if ($failures -ne 0) {
         throw 'Conflicting process.'
     }
@@ -244,6 +254,14 @@ function ConvertTo-PublicEvidence($State) {
         etwMetadataVerified = [bool]$State.etwMetadataVerified
         etwCreationIdentityVerified = [bool]$State.etwCreationIdentityVerified
         collectorPostProbeVerified = [bool]$State.collectorPostProbeVerified
+        collectorPostProbeSubphase = [int]$State.collectorPostProbeSubphase
+        collectorPostProbeChildResult = [int]$State.collectorPostProbeChildResult
+        collectorPostProbeMatchingStarts = [int]$State.collectorPostProbeMatchingStarts
+        collectorPostProbeMatchingStops = [int]$State.collectorPostProbeMatchingStops
+        collectorPostProbeWitnessMatchingStarts = [int]$State.collectorPostProbeWitnessMatchingStarts
+        collectorPostProbeWitnessMatchingStops = [int]$State.collectorPostProbeWitnessMatchingStops
+        collectorPostProbeCorrelationFailures = [int]$State.collectorPostProbeCorrelationFailures
+        collectorPostProbeDirectParent = [int]$State.collectorPostProbeDirectParent
         collectorBoundExceeded = [bool]$State.collectorBoundExceeded
         selectedProcessCoverageVerified = [bool]$State.selectedProcessCoverageVerified
         globalEventLossDetectable = $false
@@ -262,6 +280,7 @@ function ConvertTo-PublicEvidence($State) {
         mtpElapsedMilliseconds = if ($null -ne $State.mtpElapsedMilliseconds) { [long]$State.mtpElapsedMilliseconds } else { $null }
         defaultMtpTimeoutExcluded = [bool]$State.defaultMtpTimeoutExcluded
         originalFailureQualified = [bool]$State.originalFailureQualified
+        # MTP's OS exit report; ETW confirmation is separate in events.
         hostExitCode = if ($null -ne $State.hostExitCode) { [int]$State.hostExitCode } else { $null }
         ungraceful = [bool]$State.ungraceful
         cancellationRequested = if ($null -ne $State.cancellationRequested) { [bool]$State.cancellationRequested } else { $null }
@@ -298,6 +317,11 @@ $state = @{
     collectorPreProbeDirectParent = 0
     etwStage = 0; etwSessionKind = 0; etwMetadataVerified = $false; etwCreationIdentityVerified = $false
     collectorPostProbeVerified = $false; collectorBoundExceeded = $false
+    collectorPostProbeSubphase = 0; collectorPostProbeChildResult = 0
+    collectorPostProbeMatchingStarts = 0; collectorPostProbeMatchingStops = 0
+    # Witness counts: -1 unchecked, 0 absent, 1 unique, 2 means >=2.
+    collectorPostProbeWitnessMatchingStarts = -1; collectorPostProbeWitnessMatchingStops = -1
+    collectorPostProbeCorrelationFailures = -1; collectorPostProbeDirectParent = 0
     selectedProcessCoverageVerified = $false; parentStartObserved = $false; rawTracePresent = $false
     hostId = 0; mtpStartedUtc = $null; mtpExitedUtc = $null; cancellationTerminationUtc = $null
     dotnetTestExitCode = $null; normalizedDotnetTestExitCode = $null; hostExitCode = $null
@@ -315,7 +339,6 @@ $script:etwPath = $null
 $script:etwTemplates = @{}
 $script:etwKeyword = $null
 $script:processEvents = [System.Collections.Generic.List[object]]::new()
-$script:preProbeId = 0
 $heartbeat = $null
 $canary = $null
 $public = $null
@@ -568,60 +591,182 @@ try {
 
 function Confirm-CollectorProbe([string] $Name, [int] $Code) {
     $begin = [datetime]::UtcNow
-    $preProbe = $Name -ceq 'before'
+    $probe = if ($Name -ceq 'before') { 'collectorPreProbe' } else { 'collectorPostProbe' }
     $child = $null
     # Subphase: 0 not started, 1 launch, 2 wait/capture, 3 ETL flush/decode,
     # 4 correlation, 5 child-result assertion, 6 complete. Child result:
     # 0 wait did not return, 1 expected, 2 unexpected. Counts: 2 means >=2.
     # These describe the unchanged probe, not the cause of a collector failure.
     try {
-        if ($preProbe) { $state.collectorPreProbeSubphase = 1 }
+        $state["${probe}Subphase"] = 1
         $child = Start-PrivateProcess $pwsh @('-NoProfile', '-Command', "[Environment]::Exit($Code)") $Name
-        if ($preProbe) { $script:preProbeId = $child.process.Id }
         # Windows Process.StartTime uses native GetProcessTimes; capture it from
         # the launched handle before waiting, independently of the ETW payload.
         $nativeStart = $child.process.StartTime.ToUniversalTime()
-        if ($preProbe) { $state.collectorPreProbeSubphase = 2 }
+        $state["${probe}Subphase"] = 2
         $state.etwStage = 3
         $result = Wait-PrivateProcess $child 30
-        if ($preProbe) {
-            $state.collectorPreProbeChildResult = if ($result -eq $Code) { 1 } else { 2 }
-            $state.collectorPreProbeSubphase = 3
-        }
+        $state["${probe}ChildResult"] = if ($result -eq $Code) { 1 } else { 2 }
+        $state["${probe}Subphase"] = 3
         Stop-PrivateEtw
         Read-PrivateEtw
         $state.etwStage = 7
-        if ($preProbe) { $state.collectorPreProbeSubphase = 4 }
+        $state["${probe}Subphase"] = 4
         $life = @{
             hostId = $child.process.Id; exitCode = $Code
             startedUtc = $nativeStart; nativeCreateTicks = $nativeStart.Ticks; exitedUtc = [datetime]::UtcNow
         }
-        $pair = @(Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow))
+        $pair = @(Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow) $probe)
         # Direct launch only; synthetic/baseline hosts have their own launcher
         # chain and retain the existing observed-parent-lifetime validation.
         $parentMatches = $pair[0].parentId -eq $PID
-        if ($preProbe) {
-            # 0 unchecked, 1 captured start parent matches worker, 2 mismatch.
-            $state.collectorPreProbeDirectParent = if ($parentMatches) { 1 } else { 2 }
-        }
+        # 0 unchecked, 1 captured start parent matches worker, 2 mismatch.
+        $state["${probe}DirectParent"] = if ($parentMatches) { 1 } else { 2 }
         if (-not $parentMatches) { throw 'Direct probe parent not established.' }
-        if ($preProbe) { $state.collectorPreProbeSubphase = 5 }
+        $state["${probe}Subphase"] = 5
         if ($result -ne $Code) { throw 'Collector probe failed.' }
-        if ($preProbe) { $state.collectorPreProbeSubphase = 6 }
+        $state["${probe}Subphase"] = 6
         $state.etwStage = 8
     } finally {
-        if ($preProbe) { $script:preProbeId = 0 }
         # Project only the tracked probe's already-captured numeric records.
         # Do not receive more events here: that could mask the original error.
-        if ($preProbe -and $null -ne $child) {
-            $state.collectorPreProbeMatchingStarts = [math]::Min(2, @($script:processEvents | Where-Object {
+        if ($null -ne $child) {
+            $state["${probe}MatchingStarts"] = [math]::Min(2, @($script:processEvents | Where-Object {
                 $_.processId -eq $child.process.Id -and $_.kind -eq 'start'
             }).Count)
-            $state.collectorPreProbeMatchingStops = [math]::Min(2, @($script:processEvents | Where-Object {
+            $state["${probe}MatchingStops"] = [math]::Min(2, @($script:processEvents | Where-Object {
                 $_.processId -eq $child.process.Id -and $_.kind -eq 'stop'
             }).Count)
         }
     }
+}
+
+function Read-IndependentWorkloadEvidence([string] $Trace, [string] $Results) {
+    $lifecycle = $null
+    try {
+        $text = Read-ControllerTrace $Trace
+        $state.rawTracePresent = $true
+        if ($state.syntheticControl) {
+            $state.launcherArgumentsVerified = $true
+            $state.privateCanaryObserved = $state.privateCanaryObserved -and $text.Contains($canary)
+        }
+        $lifecycle = Read-HostLifecycle $text
+        if ($state.syntheticControl) { $lifecycle.nativeCreateTicks = Read-ControlCreationWitness $text }
+        $state.hostId = [int]$lifecycle.hostId
+        $state.mtpStartedUtc = $lifecycle.startedUtc
+        $state.mtpExitedUtc = $lifecycle.exitedUtc
+        $state.cancellationTerminationUtc = $lifecycle.cancelUtc
+        $state.hostExitCode = [int]$lifecycle.exitCode
+        $state.ungraceful = $lifecycle.ungraceful
+        $state.cancellationRequested = $lifecycle.cancellationRequested
+        $state.cancellationTerminationLogged = $null -ne $lifecycle.cancelUtc
+        $verdict = Read-ControllerVerdict $text $lifecycle
+        $state.mtpControllerVerdict = $verdict.code
+        $state.mtpVerdictUtc = $verdict.utc
+        $state.mtpElapsedMilliseconds = $verdict.elapsedMilliseconds
+        # Under 10m excludes both configured timeouts only with an explicit
+        # negative cancellation flag and no termination log.
+        $state.defaultMtpTimeoutExcluded = Test-DefaultMtpTimeoutExcluded $state
+    } catch {
+        # Missing/invalid lifecycle or verdict fails acceptance, not TRX discovery.
+    }
+
+    if (-not $state.syntheticControl) {
+        if ($state.hostId -gt 0) {
+            try {
+                # PID-scoped filename presence in this fresh private run, not dump contents
+                # or proof that Windows captured no dump elsewhere.
+                $dumps = @(Get-ChildItem $Results -File -Recurse -Filter "Aspire.Cli.Tests_$($state.hostId)_crash.dmp")
+                $state.matchingDumpPresent = @($dumps | Where-Object { $_.Length -gt 0 }).Count -gt 0
+                $state.dumpSearchCompleted = $true
+            } catch {
+                # An incomplete search is distinct from a completed search with no match.
+            }
+        }
+        try {
+            $trx = @(Get-ChildItem $Results -File -Recurse -Filter '*.trx')
+            $state.trxPresent = $trx.Count -gt 0
+            if ($trx.Count -ne 1 -or $trx[0].Length -gt 67108864) { throw 'Missing or ambiguous test counters.' }
+            $counters = Get-TrxCounters ([System.IO.File]::ReadAllText($trx[0].FullName))
+            $state.testsTotal = $counters.total
+            $state.testsExecuted = $counters.executed
+            $state.testsPassed = $counters.passed
+            $state.testsFailed = $counters.failed
+            $state.zeroTestsExecuted = $counters.executed -eq 0
+            $state.countersAvailable = $true
+        } catch {
+            # Unknown counts must not be reported as zero tests executed.
+        }
+    }
+    return $lifecycle
+}
+
+function Confirm-SelectedProcess($Lifecycle, [datetime] $Begin, [datetime] $End) {
+    $state.phase = 4
+    if ($null -eq $Lifecycle -or $null -eq $state.mtpControllerVerdict) { throw 'Incomplete MTP evidence.' }
+    $state.etwStage = 7
+    if ($state.mtpVerdictUtc -gt $End) { throw 'MTP verdict outside capture window.' }
+    $pair = @(Get-ProcessCorrelation $script:processEvents $Lifecycle $Begin $End)
+    $parentStarts = @($script:processEvents | Where-Object {
+        $_.processId -eq $pair[0].parentId -and $_.kind -eq 'start'
+    })
+    $parentObserved = $parentStarts.Count -eq 1 -and $parentStarts[0].utc -le $pair[0].utc
+    $parentStops = @($script:processEvents | Where-Object {
+        $_.processId -eq $pair[0].parentId -and $_.kind -eq 'stop'
+    })
+    if ($parentStops.Count -gt 1 -or
+        ($parentStops.Count -eq 1 -and ($parentStops[0].utc -lt $pair[0].utc -or
+            ($parentObserved -and $parentStops[0].createTicks -ne $parentStarts[0].createTicks)))) {
+        throw 'Ambiguous parent lifetime.'
+    }
+    if (-not $state.syntheticControl -and -not $parentObserved) { throw 'Missing parent start.' }
+    $state.events = $pair
+    $state.etwCreationIdentityVerified = $true
+    $state.parentStartObserved = $parentObserved
+    $state.cancellationBeforeStop = $state.cancellationTerminationLogged -and $Lifecycle.cancelUtc -le $pair[1].utc
+    $state.selectedProcessCoverageVerified = $true
+    $state.etwStage = 8
+}
+
+function Complete-WorkloadCapture([string] $Trace, [string] $Results, [datetime] $Begin, [int] $NormalizationFailurePhase) {
+    # End/flush the workload session at the same point, even if the wrapper
+    # returned an unsupported status. Do not let that or a collector failure
+    # discard independently validated controller and test-result evidence.
+    $state.phase = 3
+    try {
+        Confirm-CollectorProbe 'after' 0
+        $state.collectorPostProbeVerified = $true
+    } catch {
+        # Preserve the probe's stage and fail without publishing an OS pair.
+    }
+    $end = [datetime]::UtcNow
+    $lifecycle = Read-IndependentWorkloadEvidence $Trace $Results
+    if (-not $state.collectorPostProbeVerified) { throw 'Post-probe failed.' }
+    try {
+        Confirm-SelectedProcess $lifecycle $Begin $end
+    } finally {
+        if ($NormalizationFailurePhase -ne 0) { $state.phase = $NormalizationFailurePhase }
+    }
+    if ($NormalizationFailurePhase -ne 0) { throw 'Invalid normalization evidence.' }
+    if (-not $state.syntheticControl) {
+        if (-not $state.dumpSearchCompleted) { throw 'Incomplete dump search.' }
+        $state.phase = 5
+        if (-not $state.countersAvailable -or $state.zeroTestsExecuted) { throw 'Invalid test counters.' }
+    }
+}
+
+function Read-BaselineExitStatus([int] $Code) {
+    $state.dotnetTestExitCode = $Code
+    # The pinned helper accepts only 0..255 (8 -> 0, otherwise unchanged).
+    # Preserve a signed outer status outside that domain, without normalizing it.
+    if ($Code -lt 0 -or $Code -gt 255) { return 3 }
+    try {
+        $normalize = Start-PrivateLauncher $pwsh @('-NoProfile', '-File', (Join-Path $candidate '.github/workflows/normalize-mtp-exit-code.ps1'), '-ExitCode', "$Code") 'normalize'
+        $state.normalizedDotnetTestExitCode = Wait-PrivateProcess $normalize 30
+    } catch { return 3 }
+    $expectedNormalized = if ($Code -eq 8) { 0 } else { $Code }
+    if ($state.normalizedDotnetTestExitCode -ne $expectedNormalized) { return 4 }
+    return 0
 }
 
 if ($FunctionsOnly) { return }
@@ -707,6 +852,7 @@ try {
     $results = Join-Path $private 'results with spaces'
     $trace = Join-Path $private 'trace with spaces'
     $null = New-Item -ItemType Directory $results, $trace
+    $normalizationFailurePhase = 0
     if ($state.syntheticControl) {
         # NOT a reproduction. Exercise the SAME private PowerShell -> .cmd launcher
         # with spaced destinations. The real child checks its received arguments,
@@ -754,10 +900,8 @@ exit /b %ERRORLEVEL%
         $state.etwStage = 3
         $code = Wait-PrivateProcess $child 30
         if ($code -ne -1) { throw 'Control exit mismatch.' }
-        $text = Read-ControllerTrace $trace
-        $state.launcherArgumentsVerified = $true
         $state.privateCanaryObserved = (Get-Content (Join-Path $private 'control.stdout') -Raw).Contains($canary) -and
-            (Get-Content (Join-Path $private 'control.stderr') -Raw).Contains($canary) -and $text.Contains($canary)
+            (Get-Content (Join-Path $private 'control.stderr') -Raw).Contains($canary)
     } else {
         # Same wrapper/heartbeat, CI properties, exclusions and MTP defaults as the
         # incident's run-tests.yml. No test/class filter; active tests remain included.
@@ -779,93 +923,15 @@ exit /b %ERRORLEVEL%
         $child = Start-PrivateLauncher (Join-Path $candidate 'dotnet.cmd') $testArguments 'test'
         $state.baselineInvocations = 1
         $state.etwStage = 3
-        $code = Wait-PrivateProcess $child 1500
-        $state.dotnetTestExitCode = $code
-        if ($code -lt 0 -or $code -gt 255) { throw 'Unexpected controller status.' }
-        # Execute the pinned candidate helper (8 -> 0; all other 0..255 unchanged).
-        # Evidence below independently rejects zero executed tests even after remapping.
-        $normalize = Start-PrivateLauncher $pwsh @('-NoProfile', '-File', (Join-Path $candidate '.github/workflows/normalize-mtp-exit-code.ps1'), '-ExitCode', "$code") 'normalize'
-        $state.normalizedDotnetTestExitCode = Wait-PrivateProcess $normalize 30
-        $state.phase = 4
-        $expectedNormalized = if ($code -eq 8) { 0 } else { $code }
-        if ($code -lt 0 -or $code -gt 255 -or $state.normalizedDotnetTestExitCode -ne $expectedNormalized) {
-            throw 'Invalid normalization evidence.'
-        }
-        $text = Read-ControllerTrace $trace
+        $normalizationFailurePhase = Read-BaselineExitStatus (Wait-PrivateProcess $child 1500)
     }
 
-    # The direct post-probe ends the workload session; stop/flush before parsing.
-    # Its correlation also validates capture at the end of the workload.
-    $state.phase = 3
-    Confirm-CollectorProbe 'after' 0
-    $state.collectorPostProbeVerified = $true
-    $state.rawTracePresent = $true
-    $state.phase = 4
-    $lifecycle = Read-HostLifecycle $text
-    if ($state.syntheticControl) { $lifecycle.nativeCreateTicks = Read-ControlCreationWitness $text }
-    $state.hostId = [int]$lifecycle.hostId
-    $state.mtpStartedUtc = $lifecycle.startedUtc
-    $state.mtpExitedUtc = $lifecycle.exitedUtc
-    $state.cancellationTerminationUtc = $lifecycle.cancelUtc
-    $state.hostExitCode = [int]$lifecycle.exitCode
-    $state.ungraceful = $lifecycle.ungraceful
-    $state.cancellationRequested = $lifecycle.cancellationRequested
-    $state.cancellationTerminationLogged = $null -ne $lifecycle.cancelUtc
-    $verdict = Read-ControllerVerdict $text $lifecycle
-    $state.mtpControllerVerdict = $verdict.code
-    $state.mtpVerdictUtc = $verdict.utc
-    $state.mtpElapsedMilliseconds = $verdict.elapsedMilliseconds
-    # Under 10m excludes both configured 10m hang and 20m suite timeouts; require
-    # the explicit warning cancellation flag as well, not merely absence of logs.
-    $state.defaultMtpTimeoutExcluded = Test-DefaultMtpTimeoutExcluded $state
-    $state.etwStage = 7
-    $end = [datetime]::UtcNow
-    if ($verdict.utc -gt $end) { throw 'MTP verdict outside capture window.' }
-    $state.events = @(Get-ProcessCorrelation $script:processEvents $lifecycle $begin $end)
-    $state.etwCreationIdentityVerified = $true
-    if ($state.cancellationTerminationLogged) {
-        $state.cancellationBeforeStop = $lifecycle.cancelUtc -le $state.events[1].utc
-    }
-    $state.phase = 4
-    $parentStarts = @($script:processEvents | Where-Object {
-        $_.processId -eq $state.events[0].parentId -and $_.kind -eq 'start'
-    })
-    $state.parentStartObserved = $parentStarts.Count -eq 1 -and $parentStarts[0].utc -le $state.events[0].utc
-    $parentStops = @($script:processEvents | Where-Object {
-        $_.processId -eq $state.events[0].parentId -and $_.kind -eq 'stop'
-    })
-    if ($parentStops.Count -gt 1 -or
-        ($parentStops.Count -eq 1 -and ($parentStops[0].utc -lt $state.events[0].utc -or
-            ($state.parentStartObserved -and $parentStops[0].createTicks -ne $parentStarts[0].createTicks)))) {
-        throw 'Ambiguous parent lifetime.'
-    }
-    if (-not $state.syntheticControl -and -not $state.parentStartObserved) { throw 'Missing parent start.' }
-    $state.selectedProcessCoverageVerified = $true
-    $state.etwStage = 8
-
-    # Exact PID-scoped default MTP crashdump filename, in this fresh private run.
-    # Presence is NOT verification of dump contents, and absence is not proof that
-    # Windows captured no dump elsewhere. No dump is ever uploaded.
+    Complete-WorkloadCapture $trace $results $begin $normalizationFailurePhase
     if (-not $state.syntheticControl) {
-        $dumps = @(Get-ChildItem $results -File -Recurse -Filter "Aspire.Cli.Tests_$($lifecycle.hostId)_crash.dmp")
-        $state.matchingDumpPresent = @($dumps | Where-Object { $_.Length -gt 0 }).Count -gt 0
-        $state.dumpSearchCompleted = $true
-        $state.phase = 5
-        $trx = @(Get-ChildItem $results -File -Recurse -Filter '*.trx')
-        $state.trxPresent = $trx.Count -gt 0
-        if ($trx.Count -ne 1 -or $trx[0].Length -gt 67108864) { throw 'Missing or ambiguous test counters.' }
-        $counters = Get-TrxCounters ([System.IO.File]::ReadAllText($trx[0].FullName))
-        $state.countersAvailable = $true
-        $state.testsTotal = $counters.total
-        $state.testsExecuted = $counters.executed
-        $state.testsPassed = $counters.passed
-        $state.testsFailed = $counters.failed
-        $state.zeroTestsExecuted = $counters.executed -eq 0
-        if ($state.zeroTestsExecuted) { throw 'Zero executed tests.' }
         $state.originalFailureQualified = Test-OriginalFailureQualification $state
         $state.phase = 7
         if ($state.normalizedDotnetTestExitCode -ne 0 -or $state.mtpControllerVerdict -ne 0 -or
-            $lifecycle.exitCode -ne 0 -or $counters.failed -ne 0) {
+            $state.hostExitCode -ne 0 -or $state.testsFailed -ne 0) {
             throw 'Test outcome was not successful.'
         }
     }
