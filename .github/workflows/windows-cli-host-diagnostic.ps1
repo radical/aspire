@@ -191,6 +191,10 @@ function ConvertTo-PublicEvidence($State) {
         buildSucceeded = [bool]$State.buildSucceeded
         collectorStarted = [bool]$State.collectorStarted
         collectorPreProbeVerified = [bool]$State.collectorPreProbeVerified
+        collectorPreProbeSubphase = [int]$State.collectorPreProbeSubphase
+        collectorPreProbeChildResult = [int]$State.collectorPreProbeChildResult
+        collectorPreProbeMatchingStarts = [int]$State.collectorPreProbeMatchingStarts
+        collectorPreProbeMatchingStops = [int]$State.collectorPreProbeMatchingStops
         collectorPostProbeVerified = [bool]$State.collectorPostProbeVerified
         collectorBoundExceeded = [bool]$State.collectorBoundExceeded
         selectedProcessCoverageVerified = [bool]$State.selectedProcessCoverageVerified
@@ -240,6 +244,8 @@ $state = @{
     syntheticControl = $false; baselineInvocations = 0; phase = 1
     identityVerified = $false; imageFamilyVerified = $false; exactIncidentImageBuild = $false
     buildSucceeded = $false; collectorStarted = $false; collectorPreProbeVerified = $false
+    collectorPreProbeSubphase = 0; collectorPreProbeChildResult = 0
+    collectorPreProbeMatchingStarts = 0; collectorPreProbeMatchingStops = 0
     collectorPostProbeVerified = $false; collectorBoundExceeded = $false
     selectedProcessCoverageVerified = $false; parentStartObserved = $false; rawTracePresent = $false
     hostId = 0; mtpStartedUtc = $null; mtpExitedUtc = $null; cancellationTerminationUtc = $null
@@ -325,7 +331,13 @@ function Wait-PrivateProcess($Child, [int] $TimeoutSeconds, [switch] $Collect) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         while (-not $Child.process.WaitForExit(250)) {
-            if ($Collect) { Receive-ProcessEvents }
+            if ($Collect) {
+                # Leave delivery marked on error; restore wait only after success.
+                $preProbeDrain = $state.collectorPreProbeSubphase -eq 2
+                if ($preProbeDrain) { $state.collectorPreProbeSubphase = 3 }
+                Receive-ProcessEvents
+                if ($preProbeDrain) { $state.collectorPreProbeSubphase = 2 }
+            }
             if ($watch.Elapsed.TotalSeconds -gt $TimeoutSeconds) { throw 'Process timed out.' }
         }
         if (-not $Child.stdout.Wait(10000) -or -not $Child.stderr.Wait(10000)) { throw 'Output capture incomplete.' }
@@ -371,12 +383,40 @@ try {
 
 function Confirm-CollectorProbe([string] $Name, [int] $Code) {
     $begin = [datetime]::UtcNow
-    $child = Start-PrivateProcess $pwsh @('-NoProfile', '-Command', "[Environment]::Exit($Code)") $Name
-    $result = Wait-PrivateProcess $child 30 -Collect
-    Wait-ProcessTrace $child.process.Id
-    $life = @{ hostId = $child.process.Id; exitCode = $Code; startedUtc = $begin; exitedUtc = [datetime]::UtcNow }
-    $null = Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow)
-    if ($result -ne $Code) { throw 'Collector probe failed.' }
+    $preProbe = $Name -ceq 'before'
+    $child = $null
+    # Subphase: 0 not started, 1 launch, 2 wait/capture, 3 event delivery,
+    # 4 correlation, 5 child-result assertion, 6 complete. Child result:
+    # 0 wait did not return, 1 expected, 2 unexpected. Counts: 2 means >=2.
+    # These describe the unchanged probe, not the cause of a collector failure.
+    try {
+        if ($preProbe) { $state.collectorPreProbeSubphase = 1 }
+        $child = Start-PrivateProcess $pwsh @('-NoProfile', '-Command', "[Environment]::Exit($Code)") $Name
+        if ($preProbe) { $state.collectorPreProbeSubphase = 2 }
+        $result = Wait-PrivateProcess $child 30 -Collect
+        if ($preProbe) {
+            $state.collectorPreProbeChildResult = if ($result -eq $Code) { 1 } else { 2 }
+            $state.collectorPreProbeSubphase = 3
+        }
+        Wait-ProcessTrace $child.process.Id
+        if ($preProbe) { $state.collectorPreProbeSubphase = 4 }
+        $life = @{ hostId = $child.process.Id; exitCode = $Code; startedUtc = $begin; exitedUtc = [datetime]::UtcNow }
+        $null = Get-ProcessCorrelation $script:processEvents $life $begin.AddSeconds(-1) ([datetime]::UtcNow)
+        if ($preProbe) { $state.collectorPreProbeSubphase = 5 }
+        if ($result -ne $Code) { throw 'Collector probe failed.' }
+        if ($preProbe) { $state.collectorPreProbeSubphase = 6 }
+    } finally {
+        # Project only the tracked probe's already-captured numeric records.
+        # Do not receive more events here: that could mask the original error.
+        if ($preProbe -and $null -ne $child) {
+            $state.collectorPreProbeMatchingStarts = [math]::Min(2, @($script:processEvents | Where-Object {
+                $_.processId -eq $child.process.Id -and $_.kind -eq 'start'
+            }).Count)
+            $state.collectorPreProbeMatchingStops = [math]::Min(2, @($script:processEvents | Where-Object {
+                $_.processId -eq $child.process.Id -and $_.kind -eq 'stop'
+            }).Count)
+        }
+    }
 }
 
 function Wait-ProcessTrace([int] $ProcessId) {
