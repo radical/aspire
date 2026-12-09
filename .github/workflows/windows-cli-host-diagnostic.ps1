@@ -59,32 +59,32 @@ function Read-HostLifecycle([string] $Text) {
 
 function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [datetime] $WindowEnd, [string] $ProbePrefix) {
     $records = @($Events | Where-Object { $_.processId -eq $Lifecycle.hostId })
+    # A direct probe or synthetic host can distinguish an earlier lifetime of
+    # the same PID. The baseline host has no native witness: use all PID records.
+    $hasNativeWitness = $Lifecycle.ContainsKey('nativeCreateTicks')
+    if ($hasNativeWitness) {
+        $records = @($records | Where-Object { $_.createTicks -eq $Lifecycle.nativeCreateTicks })
+    }
     $starts = @($records | Where-Object { $_.kind -eq 'start' })
     $stops = @($records | Where-Object { $_.kind -eq 'stop' })
-    if ($ProbePrefix -ceq 'collectorPostProbe') {
-        # Compare exact native creation identity for diagnostics only. PID reuse
-        # still fails the unchanged all-record cardinality check below.
-        $state.collectorPostProbeWitnessMatchingStarts = [math]::Min(2, @($starts | Where-Object {
-            $_.createTicks -eq $Lifecycle.nativeCreateTicks
-        }).Count)
-        $state.collectorPostProbeWitnessMatchingStops = [math]::Min(2, @($stops | Where-Object {
-            $_.createTicks -eq $Lifecycle.nativeCreateTicks
-        }).Count)
+    if ($hasNativeWitness -and $ProbePrefix -ceq 'collectorPostProbe') {
+        $state.collectorPostProbeWitnessMatchingStarts = [math]::Min(2, $starts.Count)
+        $state.collectorPostProbeWitnessMatchingStops = [math]::Min(2, $stops.Count)
     }
     # Direct probes only: -1 unchecked, 0 checked/pass, OR of failed predicates:
-    # 1 start count, 2 stop count, 4 RETIRED (start/stop parent agreement),
+    # 1 selected start count, 2 selected stop count, 4 RETIRED (parent agreement),
     # 8 start before window,
     # 16 stop after window, 32 start after stop, 64 logged start >5s after creation,
     # 128 lifecycle start after stop, 256 lifecycle exit <stop-1s,
     # 512 lifecycle exit after window, 1024 signed exit-code disagreement,
     # 2048 exact ETW process CreateTime disagreement (PID reuse/missing pair),
-    # 4096 creation after logged start, 8192 independent creation-witness mismatch.
+    # 4096 creation after logged start, 8192 RETIRED (witness now gates selection).
     # With ambiguous counts, only the count predicates are evaluated. Keep probe
     # IDs and timestamps private.
     $failures = 0
     if ($starts.Count -ne 1) { $failures = $failures -bor 1 }
     if ($stops.Count -ne 1) { $failures = $failures -bor 2 }
-    # Multiple starts/stops mean PID reuse, duplicate delivery, or ambiguous coverage.
+    # Reject missing or duplicate selected records, even with a native witness.
     if ($failures -ne 0) {
         if ($ProbePrefix) { $state["${ProbePrefix}CorrelationFailures"] = $failures }
         throw 'Ambiguous process.'
@@ -101,9 +101,6 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     # https://github.com/microsoft/testfx/blob/a81dff85c81f88b1cd0421619225b1037341d201/src/Platform/Microsoft.Testing.Platform/Logging/FileLogger.cs
     if ($start.utc -gt $Lifecycle.startedUtc) { $failures = $failures -bor 4096 }
     if (($Lifecycle.startedUtc - $start.utc).TotalSeconds -gt 5) { $failures = $failures -bor 64 }
-    if ($Lifecycle.ContainsKey('nativeCreateTicks') -and $Lifecycle.nativeCreateTicks -ne $start.createTicks) {
-        $failures = $failures -bor 8192
-    }
     if ($Lifecycle.startedUtc -gt $stop.utc) { $failures = $failures -bor 128 }
     if ($Lifecycle.exitedUtc -lt $stop.utc.AddSeconds(-1)) { $failures = $failures -bor 256 }
     if ($Lifecycle.exitedUtc -gt $WindowEnd) { $failures = $failures -bor 512 }
