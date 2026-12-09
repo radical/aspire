@@ -61,17 +61,34 @@ function Get-ProcessCorrelation($Events, $Lifecycle, [datetime] $WindowStart, [d
     $records = @($Events | Where-Object { $_.processId -eq $Lifecycle.hostId })
     $starts = @($records | Where-Object { $_.kind -eq 'start' })
     $stops = @($records | Where-Object { $_.kind -eq 'stop' })
+    $preProbe = $script:preProbeId -gt 0 -and $Lifecycle.hostId -eq $script:preProbeId
+    # Pre-probe only: -1 unchecked, 0 checked/pass, OR of every failed predicate:
+    # 1 start count, 2 stop count, 4 parent disagreement, 8 start before window,
+    # 16 stop after window, 32 start after stop, 64 MTP/start skew >5s,
+    # 128 lifecycle start after stop, 256 lifecycle exit <stop-1s,
+    # 512 lifecycle exit after window, 1024 signed exit-code disagreement.
+    # Keep raw pre-probe IDs and timestamps private.
+    $failures = 0
+    if ($starts.Count -ne 1) { $failures = $failures -bor 1 }
+    if ($stops.Count -ne 1) { $failures = $failures -bor 2 }
     # Multiple starts/stops mean PID reuse, duplicate delivery, or ambiguous coverage.
-    if ($starts.Count -ne 1 -or $stops.Count -ne 1) {
+    if ($failures -ne 0) {
+        if ($preProbe) { $state.collectorPreProbeCorrelationFailures = $failures }
         throw 'Ambiguous process.'
     }
     $start = $starts[0]
     $stop = $stops[0]
-    if ($start.parentId -ne $stop.parentId -or $start.utc -lt $WindowStart -or
-        $stop.utc -gt $WindowEnd -or $start.utc -gt $stop.utc -or
-        [math]::Abs(($Lifecycle.startedUtc - $start.utc).TotalSeconds) -gt 5 -or
-        $Lifecycle.startedUtc -gt $stop.utc -or $Lifecycle.exitedUtc -lt $stop.utc.AddSeconds(-1) -or
-        $Lifecycle.exitedUtc -gt $WindowEnd -or $Lifecycle.exitCode -ne $stop.exitCode) {
+    if ($start.parentId -ne $stop.parentId) { $failures = $failures -bor 4 }
+    if ($start.utc -lt $WindowStart) { $failures = $failures -bor 8 }
+    if ($stop.utc -gt $WindowEnd) { $failures = $failures -bor 16 }
+    if ($start.utc -gt $stop.utc) { $failures = $failures -bor 32 }
+    if ([math]::Abs(($Lifecycle.startedUtc - $start.utc).TotalSeconds) -gt 5) { $failures = $failures -bor 64 }
+    if ($Lifecycle.startedUtc -gt $stop.utc) { $failures = $failures -bor 128 }
+    if ($Lifecycle.exitedUtc -lt $stop.utc.AddSeconds(-1)) { $failures = $failures -bor 256 }
+    if ($Lifecycle.exitedUtc -gt $WindowEnd) { $failures = $failures -bor 512 }
+    if ($Lifecycle.exitCode -ne $stop.exitCode) { $failures = $failures -bor 1024 }
+    if ($preProbe) { $state.collectorPreProbeCorrelationFailures = $failures }
+    if ($failures -ne 0) {
         throw 'Conflicting process.'
     }
     return @($start, $stop)
@@ -200,6 +217,7 @@ function ConvertTo-PublicEvidence($State) {
         collectorPreProbeStopProjectionFailure = [int]$State.collectorPreProbeStopProjectionFailure
         collectorPreProbeStopDrain = [int]$State.collectorPreProbeStopDrain
         collectorPreProbeSubscriptionError = [int]$State.collectorPreProbeSubscriptionError
+        collectorPreProbeCorrelationFailures = [int]$State.collectorPreProbeCorrelationFailures
         collectorPostProbeVerified = [bool]$State.collectorPostProbeVerified
         collectorBoundExceeded = [bool]$State.collectorBoundExceeded
         selectedProcessCoverageVerified = [bool]$State.selectedProcessCoverageVerified
@@ -254,6 +272,7 @@ $state = @{
     collectorPreProbeStopNotificationSeen = $false; collectorPreProbeStopPidMatched = $false
     collectorPreProbeStopProjectionFailure = 0
     collectorPreProbeStopDrain = 0; collectorPreProbeSubscriptionError = 0
+    collectorPreProbeCorrelationFailures = -1
     collectorPostProbeVerified = $false; collectorBoundExceeded = $false
     selectedProcessCoverageVerified = $false; parentStartObserved = $false; rawTracePresent = $false
     hostId = 0; mtpStartedUtc = $null; mtpExitedUtc = $null; cancellationTerminationUtc = $null
