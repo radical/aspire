@@ -62,6 +62,9 @@ the manifests in the release job. This matches the
 [WinGet repository's documented layout](https://learn.microsoft.com/windows/package-manager/package/repository);
 the upstream validation checks directory layout as part of submission.
 Prerelease artifacts retain the flat layout used by the dogfood workflow.
+The preparation job also downloads `wingetcreate` and runs `wingetcreate info`
+in regular builds as a compatibility probe; the release job performs its own
+startup check before submission.
 
 `UseEsrpForWinGet=false` (the default) submits stable manifests through
 wingetcreate, using `aspire-winget-bot-pat` from `Aspire-Secrets`. It locates

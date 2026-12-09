@@ -380,6 +380,6 @@ Write-Host "Successfully generated WinGet manifests at: $OutputPath"
 Write-Host ""
 Write-Host "Next steps:"
 Write-Host "  1. Validate manifests: winget validate --manifest `"$OutputPath`""
-Write-Host "  2. Submit stable releases through release-publish-nuget with UseEsrpForWinGet enabled."
+Write-Host "  2. Submit stable releases through release-publish-nuget (wingetcreate by default; ESRP when selected)."
 
 exit 0
