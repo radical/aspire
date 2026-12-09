@@ -4,7 +4,7 @@
 # 1. Downloads signed packages from a specified build
 # 2. Publishes packages to NuGet.org and npm
 # 3. Promotes the build to the Aspire GA channel via darc
-# 4. Submits WinGet manifests
+# 4. Submits WinGet manifests through wingetcreate (default) or ESRP (opt-in)
 # 5. Optionally publishes the signed VS Code extension to the Marketplace
 # 6. Dispatches the release-github-tasks GitHub Actions workflow as the
 #    aspire-repo-bot GitHub App (tag, DRAFT GitHub Release, merge-back PR,
@@ -84,16 +84,6 @@ parameters:
     type: boolean
     default: false
 
-  - name: WinGetPublishOwners
-    displayName: '[Advanced] WinGet ESRP owner (single Microsoft alias or email)'
-    type: string
-    default: 'joperezr'
-
-  - name: WinGetPublishApprovers
-    displayName: '[Advanced] WinGet ESRP approver (single Microsoft alias or email; must differ from the owner)'
-    type: string
-    default: 'adamratzman'
-
   - name: SkipGitHubTasks
     displayName: '[Advanced] Skip GitHub Tasks dispatch (re-run after success)'
     type: boolean
@@ -152,7 +142,7 @@ variables:
   # Variable group containing aspire-repo-bot credentials.
   # Note: NuGet and VS Code Marketplace publishing use service connections instead of API keys.
   - group: Aspire-Release-Secrets
-  # Variable group containing aspire-winget-bot-pat for WinGet publishing
+  # Variable group containing aspire-winget-bot-pat for wingetcreate publishing.
   - group: Aspire-Secrets
   # Required by the MicroBuildCleanup@1 telemetry task auto-injected by
   # MicroBuild.1ES.Official.Publish.yml@MicroBuildTemplate at the END of every job.
@@ -266,32 +256,6 @@ extends:
                     artifactName: 'aspire-vscode-extension'
             steps:
               - checkout: none
-
-              - ${{ if and(eq(parameters.UseEsrpForWinGet, true), eq(parameters.SkipWinGetPublish, false), eq(parameters.IsPrerelease, false)) }}:
-                # Fail contact configuration before any release publishing or promotion.
-                - powershell: |
-                    $ErrorActionPreference = 'Stop'
-                    $contacts = @{}
-                    foreach ($entry in @(
-                      @{ Name = 'owner'; Value = $env:WINGET_ESRP_OWNERS },
-                      @{ Name = 'approver'; Value = $env:WINGET_ESRP_APPROVERS }
-                    )) {
-                      $alias = ([string]$entry.Value).Trim().ToLowerInvariant()
-                      if ($alias -notmatch '^[a-z][a-z0-9-]*(?:@microsoft\.com)?$') {
-                        throw "WinGet ESRP $($entry.Name) must be a single Microsoft alias or @microsoft.com email."
-                      }
-                      $contacts[$entry.Name] = ($alias -replace '@microsoft\.com$', '') + '@microsoft.com'
-                    }
-                    if ($contacts.owner -eq $contacts.approver) {
-                      throw 'WinGet ESRP owner and approver must differ.'
-                    }
-                    Write-Host "##vso[task.setvariable variable=owners;isOutput=true]$($contacts.owner)"
-                    Write-Host "##vso[task.setvariable variable=approvers;isOutput=true]$($contacts.approver)"
-                  name: ValidateWinGetContacts
-                  displayName: 'Validate WinGet ESRP contacts'
-                  env:
-                    WINGET_ESRP_OWNERS: ${{ parameters.WinGetPublishOwners }}
-                    WINGET_ESRP_APPROVERS: ${{ parameters.WinGetPublishApprovers }}
 
               - powershell: |
                   Write-Host "=== Prepare Artifacts Stage ==="
@@ -691,8 +655,7 @@ extends:
 
               # Copy installer artifacts to expected locations for output.
               # Entries whose source directory doesn't exist are silently skipped, which
-              # handles re-runs where SkipWinGetPublish caused the corresponding
-              # download step to be omitted.
+              # handles re-runs where WinGet publishing is skipped.
               - powershell: |
                   $artifacts = @(
                     @{ Name = 'winget-manifests-stable'; Source = '$(Pipeline.Workspace)/aspire-build/winget-manifests-stable'; Target = '$(Pipeline.Workspace)/installers/winget-manifests-stable' }
@@ -2141,7 +2104,7 @@ extends:
                   } else {
                     Write-Host " (EXECUTED)"
                   }
-                  Write-Host "║ WinGet:         ${{ parameters.SkipWinGetPublish }}" -NoNewline
+                  Write-Host "║ WinGet: ESRP=${{ parameters.UseEsrpForWinGet }} Skip=${{ parameters.SkipWinGetPublish }}" -NoNewline
                   if ("${{ parameters.SkipWinGetPublish }}" -eq "true") {
                     Write-Host " (SKIPPED)"
                   } elseif ("${{ parameters.IsPrerelease }}" -eq "true") {
@@ -2369,9 +2332,6 @@ extends:
               timeoutInMinutes: 300
             ${{ else }}:
               timeoutInMinutes: 30
-            variables:
-              WinGetPublishOwnersEffective: $[ stageDependencies.PrepareArtifacts.PrepareJob.outputs['ValidateWinGetContacts.owners'] ]
-              WinGetPublishApproversEffective: $[ stageDependencies.PrepareArtifacts.PrepareJob.outputs['ValidateWinGetContacts.approvers'] ]
             pool:
               name: NetCore1ESPool-Internal
               image: windows.vs2026preview.scout.amd64
@@ -2379,8 +2339,8 @@ extends:
             templateContext:
               type: releaseJob
               isProduction: true
-              # The direct ESRP task authenticates through its service connection;
-              # neither path needs the MicroBuild publishing plugin.
+              # Verify whether the direct ESRP path requires the separate
+              # MicroBuild publish-approval check before the first live submission.
               mb:
                 publish:
                   enabled: false
@@ -2395,14 +2355,12 @@ extends:
                     manifestArtifactPath: $(Pipeline.Workspace)/winget/winget-manifests-stable
                     packageIdentifier: Microsoft.Aspire
                     dryRun: ${{ parameters.DryRun }}
-              - ${{ if and(eq(parameters.UseEsrpForWinGet, true), eq(parameters.SkipWinGetPublish, false), eq(parameters.IsPrerelease, false)) }}:
+              - ${{ else }}:
                 - template: /eng/pipelines/templates/publish-winget-esrp.yml@self
                   parameters:
                     manifestArtifactPath: $(Pipeline.Workspace)/winget/winget-manifests-stable
                     packageIdentifier: Microsoft.Aspire
                     dryRun: ${{ parameters.DryRun }}
-                    owners: $(WinGetPublishOwnersEffective)
-                    approvers: $(WinGetPublishApproversEffective)
 
       # ===== STAGE 3: GITHUB TASKS =====
       # Three responsibilities, all running as (or against) the aspire-repo-bot

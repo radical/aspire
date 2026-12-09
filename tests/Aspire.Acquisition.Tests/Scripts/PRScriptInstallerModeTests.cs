@@ -897,6 +897,57 @@ public class PRScriptInstallerModeTests(ITestOutputHelper testOutput)
 
     [Fact]
     [RequiresTools(["pwsh"])]
+    public async Task PowerShell_PrepareWinGetManifest_GeneratesRepositoryLayoutAndKeepsDogfoodAtArtifactRoot()
+    {
+        using var env = new TestEnvironment();
+        var archiveRoot = Path.Combine(env.TempDirectory, "archives");
+        await CreateFakeWinGetArchivesAsync(archiveRoot);
+        var artifactDir = Path.Combine(env.TempDirectory, "winget-output");
+        var manifestDir = Path.Combine(artifactDir, "manifests", "m", "Microsoft", "Aspire", "13.3.0");
+        using var cmd = new ScriptToolCommand("eng/winget/prepare-manifest-artifact.ps1", env, _testOutput);
+
+        var result = await cmd.ExecuteAsync(
+            "-Channel", "stable",
+            "-ArchiveRoot", archiveRoot,
+            "-OutputPath", artifactDir,
+            "-ManifestOutputPath", manifestDir,
+            "-ReleaseNotesUrl", "https://aspire.dev",
+            "-ValidationMode", "GenerateOnly");
+
+        result.EnsureSuccessful();
+
+        Assert.True(File.Exists(Path.Combine(manifestDir, "Microsoft.Aspire.yaml")));
+        Assert.True(File.Exists(Path.Combine(manifestDir, "Microsoft.Aspire.installer.yaml")));
+        Assert.True(File.Exists(Path.Combine(manifestDir, "Microsoft.Aspire.locale.en-US.yaml")));
+        Assert.True(File.Exists(Path.Combine(artifactDir, "dogfood.ps1")));
+        Assert.False(File.Exists(Path.Combine(manifestDir, "dogfood.ps1")));
+        var localeManifest = await File.ReadAllTextAsync(Path.Combine(manifestDir, "Microsoft.Aspire.locale.en-US.yaml"));
+        Assert.Contains("ReleaseNotesUrl: https://aspire.dev", localeManifest);
+    }
+
+    [Fact]
+    [RequiresTools(["pwsh"])]
+    public async Task PowerShell_PrepareWinGetManifest_RejectsUnsafeVersionForRepositoryLayout()
+    {
+        using var env = new TestEnvironment();
+        var outputDir = Path.Combine(env.TempDirectory, "winget-output");
+        var manifestDir = Path.Combine(outputDir, "manifests", "m", "Microsoft", "Aspire", "unsafe");
+        using var cmd = new ScriptToolCommand("eng/winget/prepare-manifest-artifact.ps1", env, _testOutput);
+
+        var result = await cmd.ExecuteAsync(
+            "-Version", "../escape",
+            "-Channel", "stable",
+            "-OutputPath", outputDir,
+            "-ManifestOutputPath", manifestDir,
+            "-ValidationMode", "GenerateOnly");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Invalid WinGet package version for a manifest path", result.Output);
+        Assert.False(Directory.Exists(outputDir));
+    }
+
+    [Fact]
+    [RequiresTools(["pwsh"])]
     [SkipOnPlatform(TestPlatforms.Linux | TestPlatforms.OSX | TestPlatforms.FreeBSD, "winget is Windows-only")]
     public async Task PowerShell_WinGetDogfood_Force_PassesForceToWingetInstall()
     {

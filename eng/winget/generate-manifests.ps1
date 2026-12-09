@@ -380,6 +380,6 @@ Write-Host "Successfully generated WinGet manifests at: $OutputPath"
 Write-Host ""
 Write-Host "Next steps:"
 Write-Host "  1. Validate manifests: winget validate --manifest `"$OutputPath`""
-Write-Host "  2. Submit to winget-pkgs: wingetcreate submit --token YOUR_PAT `"$([System.IO.Path]::Combine($OutputPath, "$PackageIdentifier.yaml"))`" `"$([System.IO.Path]::Combine($OutputPath, "$PackageIdentifier.installer.yaml"))`" `"$([System.IO.Path]::Combine($OutputPath, "$PackageIdentifier.locale.en-US.yaml"))`""
+Write-Host "  2. Submit stable releases through release-publish-nuget with UseEsrpForWinGet enabled."
 
 exit 0

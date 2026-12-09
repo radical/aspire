@@ -6,6 +6,16 @@
     Generates WinGet manifests, optionally validates/tests them, and adds the
     dogfood helper script. This script intentionally does not publish artifacts;
     each CI system owns its upload task.
+
+.PARAMETER OutputPath
+    Artifact root. The dogfood helper script is placed here.
+
+.PARAMETER ManifestOutputPath
+    Directory where the generated manifest YAML files are written. Defaults to
+    OutputPath; use this to generate a repository-shaped manifest tree.
+
+.PARAMETER ReleaseNotesUrl
+    Optional release-notes URL passed to generate-manifests.ps1.
 #>
 
 [CmdletBinding()]
@@ -28,6 +38,12 @@ param(
 
     [Parameter(Mandatory = $true)]
     [string]$OutputPath,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ManifestOutputPath,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ReleaseNotesUrl,
 
     [Parameter(Mandatory = $false)]
     [ValidateSet("Full", "Offline", "GenerateOnly")]
@@ -88,6 +104,14 @@ if ([string]::IsNullOrWhiteSpace($ArtifactVersion)) {
     $ArtifactVersion = $Version
 }
 
+$manifestOutputPathWasSpecified = -not [string]::IsNullOrWhiteSpace($ManifestOutputPath)
+if (-not $manifestOutputPathWasSpecified) {
+    $ManifestOutputPath = $OutputPath
+} elseif ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $Version.EndsWith('.')) {
+    Write-Error "Invalid WinGet package version for a manifest path: $Version"
+    exit 1
+}
+
 $isPrereleaseInStablePackage = $Channel -ne "stable"
 
 Write-Host "Preparing WinGet manifests"
@@ -95,18 +119,23 @@ Write-Host "  Version: $Version"
 Write-Host "  Channel: $Channel"
 Write-Host "  Artifact version: $ArtifactVersion"
 Write-Host "  Template dir: $TemplateDir"
-Write-Host "  Output path: $OutputPath"
+Write-Host "  Artifact output path: $OutputPath"
+Write-Host "  Manifest output path: $ManifestOutputPath"
 Write-Host "  Validation mode: $ValidationMode"
 
 $generateArgs = @{
     Version = $Version
     ArtifactVersion = $ArtifactVersion
     TemplateDir = $TemplateDir
-    OutputPath = $OutputPath
+    OutputPath = $ManifestOutputPath
 }
 
 if (-not [string]::IsNullOrWhiteSpace($ArchiveRoot)) {
     $generateArgs.ArchiveRoot = $ArchiveRoot
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ReleaseNotesUrl)) {
+    $generateArgs.ReleaseNotesUrl = $ReleaseNotesUrl
 }
 
 if ($ValidationMode -ne "Full") {
@@ -125,14 +154,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Manifest files generated:"
-Get-ChildItem -Path $OutputPath -Recurse | Format-Table FullName
+Get-ChildItem -Path $ManifestOutputPath -Recurse | Format-Table FullName
 
-$versionedManifestPath = Get-ChildItem -Path $OutputPath -Directory -Recurse |
+$versionedManifestPath = Get-ChildItem -Path $ManifestOutputPath -Directory -Recurse |
     Where-Object { $_.Name -eq $Version } |
     Select-Object -First 1 -ExpandProperty FullName
 
 if (-not $versionedManifestPath) {
-    $versionedManifestPath = $OutputPath
+    $versionedManifestPath = $ManifestOutputPath
 }
 
 Write-Host "Versioned manifest path: $versionedManifestPath"
@@ -222,6 +251,7 @@ if ($ValidationMode -eq "Full") {
     }
 }
 
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 Copy-Item (Join-Path $ScriptDir "dogfood.ps1") (Join-Path $OutputPath "dogfood.ps1")
 
 Write-Host "WinGet manifest artifact prepared at: $OutputPath"

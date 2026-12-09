@@ -2,7 +2,7 @@
 
 ## Overview
 
-Aspire CLI is distributed via [WinGet](https://learn.microsoft.com/windows/package-manager/) for Windows (x64, arm64). Manifest PRs are submitted to the upstream [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) repository using [wingetcreate](https://github.com/microsoft/winget-create) by default, or ESRP when selected in the release pipeline.
+Aspire CLI is distributed via [WinGet](https://learn.microsoft.com/windows/package-manager/) for Windows (x64, arm64). Stable manifests are submitted to the upstream [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) repository through wingetcreate by default, with ESRP available as an opt-in alternative.
 
 ### Install commands
 
@@ -32,7 +32,7 @@ Each manifest set contains three YAML files following the [WinGet manifest schem
 | File                                                   | Description                                     |
 |--------------------------------------------------------|-------------------------------------------------|
 | `eng/pipelines/templates/prepare-winget-manifest.yml` | Generates, validates, and tests the manifests   |
-| `eng/pipelines/templates/publish-winget.yml`           | Submits the manifests via `wingetcreate submit` |
+| `eng/pipelines/templates/publish-winget.yml`           | Submits stable manifests through wingetcreate by default |
 | `eng/pipelines/templates/publish-winget-esrp.yml`      | Submits stable manifests through ESRP when selected |
 
 ## Supported Platforms
@@ -55,23 +55,26 @@ Where arch is `x64` or `arm64`.
 | `azure-pipelines.yml` (prepare stage) | Stable or prerelease manifests (artifacts only) | —                     |
 | `release-publish-nuget.yml` (release) | —                                               | Stable manifests only |
 
-Default publishing submits a PR to `microsoft/winget-pkgs` using `wingetcreate submit`.
-The Azure DevOps prepare stage installs the .NET 10 runtime, downloads the
-latest standalone `wingetcreate`, and runs `wingetcreate info`. WinGet tool
-invocations opt into major runtime roll-forward because the upstream executable
-still targets .NET 9. This
-side-effect-free smoke catches runtime compatibility changes before the release
-pipeline attempts a public submission; it does not exercise credentials or
-submission. The release WinGet job repeats the startup check whenever the
-`wingetcreate` path is selected, including dry-run builds. The ESRP
-path does not run that check, and the normal submission step runs only for
-non-dry-run builds.
+The stable Azure DevOps artifact generates manifests directly under
+`manifests/m/Microsoft/Aspire/<version>/`, with `dogfood.ps1` kept at the
+artifact root. ESRP submits that tree directly, without rebuilding or copying
+the manifests in the release job. This matches the
+[WinGet repository's documented layout](https://learn.microsoft.com/windows/package-manager/package/repository);
+the upstream validation checks directory layout as part of submission.
+Prerelease artifacts retain the flat layout used by the dogfood workflow.
 
-`UseEsrpForWinGet=true` selects ESRP submission instead of `wingetcreate`,
-reusing npm's shared service connection and registration. It supports live
-publishing; `DryRun=true` stages manifests without invoking ESRP. The ESRP
-flow retains the original installer URLs and waits for release completion.
-The existing `wingetcreate` path remains the default. See the
+`UseEsrpForWinGet=false` (the default) submits stable manifests through
+wingetcreate, using `aspire-winget-bot-pat` from `Aspire-Secrets`. It locates
+the version directory recursively and copies its YAML files into a clean
+submission directory, so it also consumes the generated repository layout.
+`UseEsrpForWinGet=true` selects ESRP instead, reusing npm's shared service
+connection and registration. Exactly one route runs; `SkipWinGetPublish=true`
+or a prerelease skips both.
+`DryRun=true` omits submission for either route. For ESRP, it verifies the
+generated tree without invoking ESRP. Live ESRP publishing retains the
+original installer URLs and waits for release completion.
+The `ReleaseNotesUrl` is set during stable manifest generation to
+`https://aspire.dev`. See the
 [release process](../../docs/release-process.md#winget-esrp-publishing) for
 contact configuration, first-run authorization checks, and recovery.
 

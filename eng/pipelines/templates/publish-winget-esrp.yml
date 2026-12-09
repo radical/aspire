@@ -2,102 +2,95 @@
 parameters:
   - name: manifestArtifactPath
     type: string
-    displayName: 'Path to the directory containing WinGet manifest .yaml files'
-  - name: version
-    type: string
-    default: ''
-    displayName: 'Package version (if empty, extracted from the manifest)'
+    displayName: 'Artifact root containing the generated WinGet repository layout'
   - name: packageIdentifier
     type: string
     displayName: 'WinGet package identifier (e.g. Microsoft.Aspire)'
   - name: dryRun
     type: boolean
-  - name: owners
-    type: string
-  - name: approvers
-    type: string
 
 steps:
   - powershell: |
+      # The stable source artifact already contains the ESRP repository layout:
+      #   winget-manifests-stable/manifests/m/Microsoft/Aspire/<version>/
+      #     ├── Microsoft.Aspire.yaml
+      #     ├── Microsoft.Aspire.installer.yaml
+      #     └── Microsoft.Aspire.locale.en-US.yaml
+      # The dogfood helper remains at the artifact root, outside the submitted tree.
+      # Operator guidance: ../../../docs/release-process.md#winget-esrp-publishing.
       $ErrorActionPreference = 'Stop'
-      $manifestRoot = '${{ parameters.manifestArtifactPath }}'
+      $artifactRoot = '${{ parameters.manifestArtifactPath }}'
       $packageId = '${{ parameters.packageIdentifier }}'
 
-      $manifestDirectories = @(Get-ChildItem -LiteralPath $manifestRoot -File -Filter '*.yaml' -Recurse |
-        Select-Object -ExpandProperty DirectoryName -Unique)
-      if ($manifestDirectories.Count -ne 1) {
-        throw "Expected one WinGet manifest directory in '$manifestRoot', found $($manifestDirectories.Count)."
-      }
-      $manifestDir = $manifestDirectories[0]
-
-      $submissionRoot = Join-Path '$(Build.StagingDirectory)' 'winget-esrp'
-      if (Test-Path -LiteralPath $submissionRoot) {
-        Remove-Item -LiteralPath $submissionRoot -Recurse -Force
-      }
-
-      $manifestStagingDirectory = Join-Path '$(Build.StagingDirectory)' 'winget-esrp-manifests'
-      if (Test-Path -LiteralPath $manifestStagingDirectory) {
-        Remove-Item -LiteralPath $manifestStagingDirectory -Recurse -Force
-      }
-      New-Item -ItemType Directory -Path $manifestStagingDirectory -Force | Out-Null
-      Get-ChildItem -LiteralPath $manifestDir -File -Filter '*.yaml' | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $manifestStagingDirectory -Force
-      }
-
-      Get-ChildItem -LiteralPath $manifestStagingDirectory -File -Filter "$packageId.locale.*.yaml" | ForEach-Object {
-        $content = Get-Content -Raw -LiteralPath $_.FullName
-        $content = $content -replace '(?m)^(\s*ReleaseNotesUrl:\s*).+$', '${1}https://aspire.dev'
-        [IO.File]::WriteAllText($_.FullName, $content, [Text.UTF8Encoding]::new($false))
-      }
-
-      Write-Host "Manifest directory: $manifestStagingDirectory"
-      Write-Host "##vso[task.setvariable variable=WinGetManifestDir]$manifestStagingDirectory"
-
-      $versionManifestPath = Join-Path $manifestStagingDirectory "$packageId.yaml"
-      $version = '${{ parameters.version }}'
-      if ([string]::IsNullOrWhiteSpace($version)) {
-        if (Test-Path -LiteralPath $versionManifestPath) {
-          $versionMatch = Select-String -LiteralPath $versionManifestPath -Pattern '^\s*PackageVersion:\s*(.+)\s*$' |
-            Select-Object -First 1
-          if ($versionMatch) {
-            # Keep the scalar text, including quotes, as the normal WinGet template does.
-            $version = $versionMatch.Matches[0].Groups[1].Value.Trim()
-          }
-        }
-
-      }
-      if ([string]::IsNullOrWhiteSpace($version)) {
-        throw "No PackageVersion found in required WinGet version manifest: $versionManifestPath"
-      }
-
-      # Strip quotes from values such as PackageVersion: "13.3.0" only for the path segment.
-      if ($version -match '^"([^"]+)"$' -or $version -match "^'([^']+)'$") {
-        $version = $Matches[1]
-      }
-
-      # Package IDs need at least two dot-separated segments, each starting with
-      # a letter or digit and containing only letters, digits, or hyphens (e.g. Microsoft.Aspire).
       if ($packageId -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+$') {
         throw "Invalid WinGet package identifier: $packageId"
       }
-      # Versions start with a letter or digit and may then contain letters, digits,
-      # dots, underscores, plus signs, or hyphens (e.g. 13.3.0-preview.1+build); no trailing dot.
-      if ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $version.EndsWith('.')) {
-        throw "Invalid WinGet package version: $version"
+
+      $manifestRoot = Join-Path $artifactRoot 'manifests'
+      if (-not (Test-Path -LiteralPath $manifestRoot -PathType Container)) {
+        throw "The generated WinGet artifact is missing its ESRP manifests directory: $manifestRoot"
       }
 
-      # Check the staged files; this does not validate YAML syntax or schema.
+      $versionManifestPaths = @(Get-ChildItem -LiteralPath $manifestRoot -File -Filter "$packageId.yaml" -Recurse)
+      if ($versionManifestPaths.Count -ne 1) {
+        throw "Expected exactly one $packageId.yaml under '$manifestRoot', found $($versionManifestPaths.Count)."
+      }
+
+      $versionManifestPath = $versionManifestPaths[0].FullName
+      $versionMatch = Select-String -LiteralPath $versionManifestPath -Pattern '^\s*PackageVersion:\s*(.+)\s*$' |
+        Select-Object -First 1
+      if (-not $versionMatch) {
+        throw "No PackageVersion found in required WinGet version manifest: $versionManifestPath"
+      }
+      # Keep the scalar text, including quotes, for ESRP; unquote only the path segment.
+      $version = $versionMatch.Matches[0].Groups[1].Value.Trim()
+      $pathVersion = $version
+      if ($pathVersion -match '^"([^"]+)"$' -or $pathVersion -match "^'([^']+)'$") {
+        $pathVersion = $Matches[1]
+      }
+
+      if ($pathVersion -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $pathVersion.EndsWith('.')) {
+        throw "Invalid WinGet package version: $pathVersion"
+      }
+
+      $expectedDirectory = $manifestRoot
+      $segments = @($packageId.Substring(0, 1).ToLowerInvariant()) + $packageId.Split('.') + @($pathVersion)
+      foreach ($segment in $segments) {
+        $expectedDirectory = Join-Path $expectedDirectory $segment
+      }
+      $actualDirectory = Split-Path -Parent $versionManifestPath
+      if (-not [string]::Equals(
+          [IO.Path]::GetFullPath($actualDirectory),
+          [IO.Path]::GetFullPath($expectedDirectory),
+          [StringComparison]::OrdinalIgnoreCase)) {
+        throw "WinGet manifests are not in the expected ESRP repository layout. Expected '$expectedDirectory', found '$actualDirectory'."
+      }
+
+      $allManifestFiles = @(Get-ChildItem -LiteralPath $manifestRoot -File -Filter '*.yaml' -Recurse)
+      $manifests = @(Get-ChildItem -LiteralPath $actualDirectory -File -Filter '*.yaml')
+      if ($allManifestFiles.Count -ne $manifests.Count) {
+        throw "Found WinGet YAML files outside the expected version directory '$actualDirectory'."
+      }
+
       foreach ($name in @("$packageId.yaml", "$packageId.installer.yaml")) {
-        if (-not (Test-Path -LiteralPath (Join-Path $manifestStagingDirectory $name) -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $actualDirectory $name) -PathType Leaf)) {
           throw "Missing required WinGet manifest: $name"
         }
       }
-      $locales = @(Get-ChildItem -LiteralPath $manifestStagingDirectory -File -Filter "$packageId.locale.*.yaml")
+      $locales = @(Get-ChildItem -LiteralPath $actualDirectory -File -Filter "$packageId.locale.*.yaml")
       if ($locales.Count -eq 0) {
-        throw "No locale manifests found for $packageId in $manifestStagingDirectory"
+        throw "No locale manifests found for $packageId in $actualDirectory"
       }
 
-      $manifests = @(Get-ChildItem -LiteralPath $manifestStagingDirectory -File -Filter '*.yaml')
+      foreach ($locale in $locales) {
+        $releaseNotesMatch = Select-String -LiteralPath $locale.FullName -Pattern '^\s*ReleaseNotesUrl:\s*(.+)\s*$' |
+          Select-Object -First 1
+        if (-not $releaseNotesMatch -or $releaseNotesMatch.Matches[0].Groups[1].Value.Trim() -ne 'https://aspire.dev') {
+          throw "Expected ReleaseNotesUrl: https://aspire.dev in $($locale.FullName)"
+        }
+      }
+
+      # Check the version directory contents; this does not validate YAML syntax or schema.
       foreach ($manifest in $manifests) {
         if ($manifest.Name -notin @("$packageId.yaml", "$packageId.installer.yaml") -and
             $manifest.Name -notlike "$packageId.locale.*.yaml") {
@@ -105,25 +98,12 @@ steps:
         }
       }
 
-      # ESRP expects one package in the WinGet repository hierarchy:
-      # manifests/<first-letter>/<identifier segments>/<version>, e.g. manifests/m/Microsoft/Aspire/13.3.0.
-      # https://eng.ms/cid/e43f7307-95ad-42d8-a681-004c23872474/fid/0b47cb3930f786a2d3643e5225554812d96ee09d0d37d1f1ec726be91032f25e
-      $destination = Join-Path $submissionRoot 'manifests'
-      $segments = @($packageId.Substring(0, 1).ToLowerInvariant()) + $packageId.Split('.') + @($version)
-      foreach ($segment in $segments) {
-        $destination = Join-Path $destination $segment
-      }
-      New-Item -ItemType Directory -Path $destination -Force | Out-Null
-      Get-ChildItem -LiteralPath $manifestStagingDirectory -File -Filter '*.yaml' | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $destination
-      }
-
-      Write-Host "Prepared WinGet manifests at $destination"
+      Write-Host "Verified ESRP manifest directory: $actualDirectory"
       Write-Host "WinGet version: $version"
-      Get-ChildItem -LiteralPath $destination -File | Sort-Object Name | ForEach-Object {
+      Get-ChildItem -LiteralPath $actualDirectory -File | Sort-Object Name | ForEach-Object {
         Write-Host "  $($_.Name)"
       }
-    displayName: '🟣Prepare WinGet ESRP manifest tree'
+    displayName: '🟣Verify generated ESRP manifest tree'
 
   # MicroBuild.Publish does not expose the Winget intent. Reuse its npm registration
   # with the direct task; Winget/WingetExternal retains the original installer URLs.
@@ -140,10 +120,10 @@ steps:
         intent: 'Winget'
         contenttype: 'WingetExternal'
         contentsource: 'Folder'
-        folderlocation: '$(Build.StagingDirectory)/winget-esrp/manifests'
+        folderlocation: '$(Pipeline.Workspace)/winget/winget-manifests-stable/manifests'
         waitforreleasecompletion: true
-        owners: '${{ parameters.owners }}'
-        approvers: '${{ parameters.approvers }}'
+        owners: 'joperezr@microsoft.com'
+        approvers: 'adamratzman@microsoft.com'
         serviceendpointurl: 'https://api.esrp.microsoft.com'
         mainpublisher: 'ESRPRELPACMAN'
         domaintenantid: '975f013f-7f24-47e8-a7d3-abc4752bf346'
