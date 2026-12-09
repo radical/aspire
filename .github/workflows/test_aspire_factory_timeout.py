@@ -3,6 +3,7 @@
 
 """Offline contract tests. These do not execute Aspire or establish efficacy."""
 
+import ast
 import copy
 import datetime
 import importlib.util
@@ -58,6 +59,215 @@ class CollectorTests(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.folder)
+
+    def workflow(self):
+        import yaml
+        return yaml.load((ROOT / ".github/workflows/reproduce-flaky-tests-worker-validation.yml").read_text(),
+                         Loader=yaml.BaseLoader)
+
+    def run_workflow_collector(self, receipt, native_exit=0, control=True, status_written=True, status_data=None):
+        worker = self.folder / "worker/.github/workflows"
+        worker.mkdir(parents=True, exist_ok=True)
+        # Execute the workflow's real shell around a process boundary, not a
+        # second implementation of its finalization/injection conditions.
+        source = ("from pathlib import Path\nimport json, sys\n"
+                  "if sys.argv[1:] == ['--finalize']:\n"
+                  "    Path('private-cleanup-ran').touch()\n"
+                  "    raise SystemExit(0)\n")
+        if receipt is not None:
+            text = receipt if isinstance(receipt, str) else json.dumps(receipt)
+            source += f"Path('evidence/result.json').write_text({json.dumps(text)})\n"
+        source += f"raise SystemExit({native_exit})\n"
+        (worker / "aspire-factory-timeout.py").write_text(source)
+        evidence = self.folder / "evidence"
+        evidence.mkdir(exist_ok=True)
+        (evidence / "result.json").write_text('{"sample":"non_sample","stage":"not_launched"}')
+        (evidence / "status.json").unlink(missing_ok=True)
+        if status_written:
+            (evidence / "status.json").write_text(status_data if status_data is not None else '{"schema":2}')
+        job = self.workflow()["jobs"]["diagnose"]
+        step = next(step for step in job["steps"] if step["name"] == "Run the original regular project workload once")
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=self.folder,
+                              env={**os.environ, "FAILURE_RETENTION_CONTROL": str(control).lower()},
+                              capture_output=True, text=True, timeout=10)
+
+    def finalized_receipt(self, outcome="Passed"):
+        details = self.select(project_trx(outcome))
+        return collector.public_receipt({
+            "stage": "finalization", "source_identity_verified": True, "private_cleanup_complete": True,
+            "runner_index": 1, "sample": collector.classify(details), "trx": details,
+            "launcher_exit": 0 if outcome == "Passed" else 2,
+        })
+
+    def test_retention_control_admission_uses_actual_job_guard(self):
+        workflow = self.workflow()
+        declaration = workflow["on"]["workflow_dispatch"]["inputs"]["failure_retention_control"]
+        self.assertEqual("boolean", declaration["type"])
+        self.assertEqual("false", declaration["default"])
+        source = workflow["jobs"]["diagnose"]["if"].replace("&&", " and ").replace("||", " or ")
+        tree = ast.parse(source, mode="eval")
+
+        def evaluate(node, context):
+            if isinstance(node, ast.Expression):
+                return evaluate(node.body, context)
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.Name) and node.id in ("true", "false"):
+                return node.id == "true"
+            if isinstance(node, ast.Attribute):
+                return context[f"{node.value.id}.{node.attr}"]
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                left, right = evaluate(node.left, context), evaluate(node.comparators[0], context)
+                return type(left) is type(right) and left == right
+            if isinstance(node, ast.BoolOp):
+                values = [evaluate(value, context) for value in node.values]
+                return all(values) if isinstance(node.op, ast.And) else any(values)
+            if isinstance(node, ast.Call):
+                args = [evaluate(arg, context) for arg in node.args]
+                return json.loads(args[0]) if node.func.id == "fromJSON" else args[1] in args[0]
+            raise AssertionError(ast.dump(node))
+
+        for control in (False, True, "false", "true", None):
+            for runners in ("1", "10", "50", "100", "250", "0", "bogus"):
+                with self.subTest(control=control, runners=runners):
+                    context = {"github.repository": "radical/aspire",
+                               "github.ref": "refs/heads/hosting-test-timeout", "github.run_attempt": 1,
+                               "inputs.runners": runners, "inputs.failure_retention_control": control}
+                    expected = type(control) is bool and runners in ("1", "10", "50", "100", "250")
+                    expected = expected and (not control or runners == "1")
+                    self.assertEqual(expected, evaluate(tree, context))
+
+    def test_retention_control_marks_startup_before_collector_or_setup_failure(self):
+        step = self.workflow()["jobs"]["diagnose"]["steps"][0]
+        run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.folder,
+                             env={**os.environ, "FAILURE_RETENTION_CONTROL": "true", "REQUESTED_RUNNERS": "10"},
+                             capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, run.returncode)
+        receipt = json.loads((self.folder / "evidence/result.json").read_text())
+        self.assertEqual("non_sample", receipt["sample"])
+        self.assertEqual("failure_retention_control", receipt["mode"])
+        self.assertFalse(receipt["baseline_sample_eligible"])
+        self.assertFalse(receipt["injected_failure"])
+
+    def test_retention_control_startup_mode_survives_native_fallback(self):
+        bin_path = self.folder / "bin"
+        bin_path.mkdir()
+        (bin_path / "uname").write_text("#!/bin/sh\nprintf '%s\\n' x86_64\n")
+        (bin_path / "uname").chmod(0o700)
+        env = {**os.environ, "PATH": str(bin_path) + os.pathsep + os.environ["PATH"],
+               "FAILURE_RETENTION_CONTROL": "true", "REQUESTED_RUNNERS": "1",
+               "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "RUNNER_ENVIRONMENT": "github-hosted",
+               "BASELINE_RUNNER_INDEX": "1", "PILOT_WORKFLOW_SHA": "a" * 40,
+               "DOTNET_ROOT": "local-test", "GITHUB_PATH": str(self.folder / "github-path")}
+        step = self.workflow()["jobs"]["diagnose"]["steps"][0]
+        run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.folder, env=env,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, run.returncode, run.stderr)
+        runner = (self.folder / "evidence/runner.json").read_text()
+        receipt = json.loads(runner)
+        self.assertEqual("failure_retention_control", receipt["mode"])
+        self.assertFalse(receipt["baseline_sample_eligible"])
+        run = self.run_workflow_collector(None, native_exit=3)
+        self.assertEqual(3, run.returncode)
+        self.assertEqual(runner, (self.folder / "evidence/runner.json").read_text())
+        self.assertEqual("non_sample", json.loads((self.folder / "evidence/result.json").read_text())["sample"])
+
+    def test_retention_control_injects_only_after_successful_finalization(self):
+        receipt = self.finalized_receipt()
+        run = self.run_workflow_collector(receipt)
+        self.assertEqual(86, run.returncode, run.stderr)
+        retained = json.loads((self.folder / "evidence/result.json").read_text())
+        self.assertEqual("non_sample", retained["sample"])
+        self.assertEqual("target_passed", retained["workload_sample"])
+        self.assertTrue(retained["collector_finalized"])
+        self.assertTrue(retained["injected_failure"])
+        self.assertEqual("", run.stdout + run.stderr)
+        cleanup = self.workflow()["jobs"]["diagnose"]["steps"][-2]
+        run = subprocess.run(["bash", "-e", "-c", cleanup["run"]], cwd=self.folder,
+                             env={**os.environ, "FAILURE_RETENTION_CONTROL": "true"},
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertTrue((self.folder / "private-cleanup-ran").is_file())
+        self.assertEqual(retained, json.loads((self.folder / "evidence/result.json").read_text()))
+
+    def test_retention_control_preserves_failed_receipt_without_injection(self):
+        receipt = self.finalized_receipt("Failed")
+        receipt["unrecognized"] = "https://example.invalid/private-payload"
+        run = self.run_workflow_collector(receipt, 2)
+        self.assertEqual(2, run.returncode)
+        retained = json.loads((self.folder / "evidence/result.json").read_text())
+        self.assertEqual("non_sample", retained["sample"])
+        self.assertEqual("reproduced_banner_timeout", retained["workload_sample"])
+        self.assertEqual("Failed", retained["target_outcome"])
+        self.assertEqual(2, retained["native_collector_exit"])
+        self.assertFalse(retained["injected_failure"])
+        self.assertNotIn("example.invalid", json.dumps(retained) + run.stdout + run.stderr)
+
+    def test_retention_control_fails_closed_on_missing_or_incomplete_finalization(self):
+        complete = self.finalized_receipt()
+        cases = [None, "{malformed", [], {}, {"sample": "invalid_sample", "stage": "not_launched"}]
+        for key, value in (("stage", "test_run"), ("private_cleanup_complete", False),
+                           ("source_identity_verified", False), ("launcher_exit", 2),
+                           ("project_result_rows", 0), ("target_outcome", "Failed")):
+            cases.append({**complete, key: value})
+        for receipt in cases:
+            with self.subTest(receipt=receipt):
+                run = self.run_workflow_collector(receipt)
+                self.assertEqual(1, run.returncode, run.stderr)
+                retained = json.loads((self.folder / "evidence/result.json").read_text())
+                self.assertEqual("non_sample", retained["sample"])
+                self.assertFalse(retained["injected_failure"])
+        run = self.run_workflow_collector(complete, status_written=False)
+        self.assertEqual(1, run.returncode)
+        self.assertFalse(json.loads((self.folder / "evidence/result.json").read_text())["injected_failure"])
+
+    def test_retention_control_always_cleanup_restores_interrupted_non_sample(self):
+        steps = self.workflow()["jobs"]["diagnose"]["steps"]
+        cleanup, upload = steps[-2:]
+        self.assertEqual("always() && steps.worker_checkout.outcome == 'success'", cleanup["if"])
+        self.assertEqual("always()", upload["if"])
+        self.assertEqual("7", upload["with"]["retention-days"])
+        self.assertEqual(["evidence/result.json", "evidence/status.json", "evidence/runner.json", "evidence/overlay.json"],
+                         upload["with"]["path"].split())
+        worker = self.folder / "worker/.github/workflows"
+        worker.mkdir(parents=True)
+        (worker / "aspire-factory-timeout.py").write_text(
+            "from pathlib import Path\nPath('private-cleanup-ran').touch()\n")
+        (self.folder / "evidence").mkdir()
+        for value in (self.finalized_receipt(), "{malformed", None):
+            with self.subTest(value=value):
+                source = self.folder / "evidence/result.json"
+                if value is None:
+                    source.unlink(missing_ok=True)
+                else:
+                    source.write_text(value if isinstance(value, str) else json.dumps(value))
+                run = subprocess.run(["bash", "-e", "-c", cleanup["run"]], cwd=self.folder,
+                                     env={**os.environ, "FAILURE_RETENTION_CONTROL": "true"},
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, run.returncode, run.stderr)
+                retained = json.loads(source.read_text())
+                self.assertEqual("non_sample", retained["sample"])
+                self.assertFalse(retained["injected_failure"])
+                self.assertTrue((self.folder / "private-cleanup-ran").is_file())
+        # A receipt filesystem failure must not skip private cleanup or expose
+        # a Python traceback on the public workflow log.
+        source.unlink()
+        source.mkdir()
+        (self.folder / "private-cleanup-ran").unlink()
+        run = subprocess.run(["bash", "-e", "-c", cleanup["run"]], cwd=self.folder,
+                             env={**os.environ, "FAILURE_RETENTION_CONTROL": "true"},
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(1, run.returncode)
+        self.assertTrue((self.folder / "private-cleanup-ran").is_file())
+        self.assertEqual("", run.stdout + run.stderr)
+
+    def test_retention_control_default_preserves_native_result_and_exit(self):
+        for outcome, code in (("Passed", 0), ("Failed", 2)):
+            with self.subTest(outcome=outcome):
+                receipt = self.finalized_receipt(outcome)
+                run = self.run_workflow_collector(receipt, code, control=False)
+                self.assertEqual(code, run.returncode)
+                self.assertEqual(receipt, json.loads((self.folder / "evidence/result.json").read_text()))
 
     def select(self, root):
         source, target = self.folder / "full.trx", self.folder / "target.trx"
@@ -312,6 +522,43 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual({"result.json", "status.json"}, {path.name for path in (self.folder / "evidence").iterdir()})
         self.assertFalse((self.folder / "baseline-scratch").exists())
         self.assertFalse((self.folder / "incident/testresults").exists())
+        run = self.run_workflow_collector(receipt, native_exit=2)
+        self.assertEqual(2, run.returncode, run.stderr)
+        retained = json.loads((self.folder / "evidence/result.json").read_text())
+        self.assertEqual("non_sample", retained["sample"])
+        self.assertEqual("reproduced_banner_timeout", retained["workload_sample"])
+        self.assertFalse(retained["injected_failure"])
+
+    def test_retention_control_injects_after_real_main_success_receipt(self):
+        (self.folder / "incident/testresults").mkdir(parents=True)
+        (self.folder / "baseline-scratch/dcp").mkdir(parents=True)
+        (self.folder / "baseline-private").mkdir()
+        (self.folder / "evidence").mkdir()
+
+        def fake_launch(args, output, env, timeout, gaps, observe):
+            ET.ElementTree(project_trx()).write(self.folder / "incident/testresults/full.trx")
+            return 0
+
+        original = Path.cwd()
+        try:
+            os.chdir(self.folder)
+            with patch.dict(os.environ, {"BASELINE_RUNNER_INDEX": "1"}), \
+                    patch.object(collector, "verify"), patch.object(collector, "launch", side_effect=fake_launch), \
+                    patch.object(collector.subprocess, "Popen"), patch.object(collector, "finish_process"), \
+                    patch.object(collector, "capture_output", return_value=lambda: None):
+                self.assertEqual(0, collector.main())
+        finally:
+            os.chdir(original)
+        native = json.loads((self.folder / "evidence/result.json").read_text())
+        native_status = (self.folder / "evidence/status.json").read_text()
+        self.assertTrue(native["private_cleanup_complete"])
+        run = self.run_workflow_collector(native, status_data=native_status)
+        self.assertEqual(86, run.returncode, run.stderr)
+        retained = json.loads((self.folder / "evidence/result.json").read_text())
+        self.assertEqual("non_sample", retained["sample"])
+        self.assertTrue(retained["collector_finalized"])
+        self.assertTrue(retained["injected_failure"])
+        self.assertEqual(native_status, (self.folder / "evidence/status.json").read_text())
 
     def test_identity_drift_blocks_launch(self):
         (self.folder / "evidence").mkdir()

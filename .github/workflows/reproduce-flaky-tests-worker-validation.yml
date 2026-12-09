@@ -10,6 +10,10 @@ on:
         type: choice
         default: '1'
         options: ['1', '10', '50', '100', '250']
+      failure_retention_control:
+        description: NON-SAMPLE retention control; requires one runner and fails after successful collector finalization
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ concurrency:
 
 jobs:
   diagnose:
-    if: github.repository == 'radical/aspire' && github.ref == 'refs/heads/hosting-test-timeout' && github.run_attempt == 1 && contains(fromJSON('["1","10","50","100","250"]'), inputs.runners)
+    if: github.repository == 'radical/aspire' && github.ref == 'refs/heads/hosting-test-timeout' && github.run_attempt == 1 && contains(fromJSON('["1","10","50","100","250"]'), inputs.runners) && (inputs.failure_retention_control == false || (inputs.failure_retention_control == true && inputs.runners == '1'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -36,6 +40,7 @@ jobs:
       BASELINE_RUNNER_INDEX: ${{ matrix.index }}
       ITERATIONS_PER_RUNNER: '1'
       MSBUILDTERMINALLOGGER: 'false'
+      FAILURE_RETENTION_CONTROL: ${{ toJSON(inputs.failure_retention_control) }}
     steps:
       - name: Record runner and requested revisions
         timeout-minutes: 1
@@ -45,7 +50,14 @@ jobs:
         run: |
           mkdir evidence baseline-private >/dev/null 2>&1
           chmod 700 baseline-private
-          printf '%s\n' '{"schema":2,"sample":"invalid_sample","stage":"not_launched"}' > evidence/result.json
+          case "$FAILURE_RETENTION_CONTROL" in
+            false) printf '%s\n' '{"schema":2,"sample":"invalid_sample","stage":"not_launched"}' > evidence/result.json ;;
+            true)
+              printf '%s\n' '{"schema":2,"sample":"non_sample","stage":"not_launched","mode":"failure_retention_control","baseline_sample_eligible":false,"injected_failure":false}' > evidence/result.json
+              test "$REQUESTED_RUNNERS" = 1
+              ;;
+            *) exit 1 ;;
+          esac
           # Do not interpolate dispatch inputs into the shell program.
           case "$REQUESTED_RUNNERS" in 1|10|50|100|250) ;; *) exit 1 ;; esac
           machine=$(uname -m)
@@ -68,6 +80,9 @@ jobs:
               "runner_os": "Linux", "runner_arch": "X64", "runner_environment": "github-hosted",
               "runner_index": int(os.environ["BASELINE_RUNNER_INDEX"]),
               "requested_runners": int(os.environ["REQUESTED_RUNNERS"]),
+              # This startup marker survives any native collector receipt/fallback.
+              "mode": "failure_retention_control" if os.environ["FAILURE_RETENTION_CONTROL"] == "true" else "baseline",
+              "baseline_sample_eligible": os.environ["FAILURE_RETENTION_CONTROL"] == "false",
               "run_id": checked("GITHUB_RUN_ID", r"[0-9]{1,20}"), "run_attempt": 1,
               "image_os": checked("ImageOS", r"ubuntu[0-9]{2,4}"),
               "image_version": checked("ImageVersion", r"[0-9.]{1,64}"),
@@ -137,12 +152,132 @@ jobs:
           GITHUB_PR_HEAD_SHA: ''
           ASPIRE_E2E_CLI_ARCHIVE_DIR: ''
           GH_TOKEN: ''
-        run: python3 worker/.github/workflows/aspire-factory-timeout.py
+        run: |
+          if [ "$FAILURE_RETENTION_CONTROL" = false ]; then
+            exec python3 worker/.github/workflows/aspire-factory-timeout.py
+          fi
+          test "$FAILURE_RETENTION_CONTROL" = true
+          python3 - <<'PY'
+          import datetime, json, re, subprocess, sys
+          from pathlib import Path
+
+          # Keep the original workload/collector untouched. Only a completed
+          # successful collector can reach the deliberate post-finalization exit.
+          code = 1
+          try:
+              code = subprocess.run(
+                  [sys.executable, "worker/.github/workflows/aspire-factory-timeout.py"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          except OSError:
+              pass
+          if code < 0:
+              code = min(255, 128 - code)
+          source = Path("evidence/result.json")
+          native = {}
+          try:
+              if source.stat().st_size <= 16384:
+                  value = json.loads(source.read_text())
+                  if isinstance(value, dict):
+                      native = value
+          except (OSError, ValueError):
+              pass
+          status_written = False
+          try:
+              status = Path("evidence/status.json")
+              if status.stat().st_size <= 65536:
+                  value = json.loads(status.read_text())
+                  status_written = isinstance(value, dict) and value.get("schema") == 2
+          except (OSError, ValueError):
+              pass
+          samples = ("invalid_sample", "target_passed", "reproduced_banner_timeout", "unrelated_target_failure")
+          counters = native.get("project_counters")
+          counters = counters if isinstance(counters, dict) else {}
+          def number(value):
+              return value if type(value) is int and 0 <= value <= 1000000 else None
+          def timestamp(value):
+              # TRX timestamps include up to seven fractional digits.
+              if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:?[0-5]\d)", value):
+                  return None
+              try:
+                  datetime.datetime.fromisoformat(value)
+                  return value
+              except ValueError:
+                  return None
+          start, end = timestamp(native.get("test_start")), timestamp(native.get("test_end"))
+          retained_counters = {key: number(counters.get(key)) for key in ("total", "executed", "passed", "failed")}
+          finalized = (
+              status_written and native.get("schema") == 2 and native.get("stage") == "finalization"
+              and native.get("source_identity_verified") is True
+              and native.get("private_cleanup_complete") is True
+              and native.get("incident") == "f78127d6deba38e5d27566627097faeb69f08cc2"
+              and native.get("method") == "Aspire.Hosting.Testing.Tests.TestingFactoryTests.HttpClientGetTest"
+              and native.get("iterations_per_runner") == 1 and native.get("runner_index") == 1
+              and number(native.get("project_result_rows")) == 159
+              and retained_counters["total"] == retained_counters["executed"] == 159
+              and retained_counters["passed"] is not None and retained_counters["failed"] is not None
+              and retained_counters["passed"] + retained_counters["failed"] == 159
+              and native.get("sample") in samples
+              and start is not None and end is not None
+              and native.get("target_outcome") in ("Passed", "Failed"))
+          inject = (
+              code == 0 and finalized and native.get("sample") == "target_passed"
+              and native.get("target_outcome") == "Passed"
+              and type(native.get("launcher_exit")) is int and native["launcher_exit"] == 0
+              and retained_counters["passed"] == 159 and retained_counters["failed"] == 0)
+          # Never copy unknown native fields, error payloads or arbitrary strings.
+          receipt = {
+              "schema": 2, "mode": "failure_retention_control", "baseline_sample_eligible": False,
+              "sample": "non_sample", "stage": "failure_retention_control",
+              "workload_sample": native.get("sample") if native.get("sample") in samples else "invalid_sample",
+              "target_outcome": native.get("target_outcome") if native.get("target_outcome") in ("Passed", "Failed") else None,
+              "test_start": start, "test_end": end,
+              "original_banner_timeout": native.get("original_banner_timeout") is True,
+              "project_counters": retained_counters,
+              "project_result_rows": number(native.get("project_result_rows")),
+              "launcher_exit": native.get("launcher_exit") if type(native.get("launcher_exit")) is int
+                  and -128 <= native["launcher_exit"] <= 255 else None,
+              "source_identity_verified": native.get("source_identity_verified") is True,
+              "private_cleanup_complete": native.get("private_cleanup_complete") is True,
+              "diagnostic_evidence": "confirmed_in_window_response"
+                  if native.get("diagnostic_evidence") == "confirmed_in_window_response" else "incomplete",
+              "native_collector_exit": code, "collector_finalized": finalized, "injected_failure": inject,
+          }
+          try:
+              pending = source.with_suffix(".pending")
+              pending.write_text(json.dumps(receipt, indent=2) + "\n")
+              pending.replace(source)
+          except OSError:
+              raise SystemExit(1)
+          raise SystemExit(86 if inject else (code or 1))
+          PY
 
       - name: Remove runner-private evidence
         if: always() && steps.worker_checkout.outcome == 'success'
         timeout-minutes: 1
-        run: python3 worker/.github/workflows/aspire-factory-timeout.py --finalize
+        run: |
+          # A killed wrapper can leave the collector's native receipt behind.
+          # Restore NON-SAMPLE before upload without claiming injection occurred.
+          control_status=0
+          if [ "$FAILURE_RETENTION_CONTROL" = true ]; then
+            python3 - <<'PY' || control_status=$?
+          import json
+          from pathlib import Path
+          path = Path("evidence/result.json")
+          receipt = {}
+          try:
+              if path.stat().st_size <= 16384:
+                  receipt = json.loads(path.read_text())
+          except (OSError, ValueError):
+              pass
+          if not isinstance(receipt, dict) or receipt.get("mode") != "failure_retention_control" or receipt.get("sample") != "non_sample":
+              try:
+                  path.write_text('{"schema":2,"mode":"failure_retention_control","sample":"non_sample","baseline_sample_eligible":false,"stage":"control_interrupted","injected_failure":false}\n')
+              except OSError:
+                  raise SystemExit(1)
+          PY
+          fi
+          python3 worker/.github/workflows/aspire-factory-timeout.py --finalize
+          exit "$control_status"
 
       - name: Upload scoped evidence
         if: always()

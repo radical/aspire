@@ -45,6 +45,37 @@ GitHub documents standard Ubuntu runners as
 Run/attempt, matrix index and allowlisted image metadata are recorded for
 admission. Runner names and arbitrary environment values are not published.
 
+## Opt-in failure-retention control
+
+`failure_retention_control` is a typed boolean, default `false`. When enabled,
+the job-level guard admits only `runners=1`; invalid combinations cannot start
+a runner. The same Ubuntu x64 job runs the unchanged original workload once.
+The control remains inside the existing 27-minute collector step, preserving
+the 59-minute total step budget and the cleanup/upload reserve.
+
+Every control run is **NON-SAMPLE**, even when the real workload passes or
+naturally fails. `runner.json` records `mode=failure_retention_control` and
+`baseline_sample_eligible=false` at startup, independently of collector output.
+The initial and final control `result.json` use `sample=non_sample`. Consumers
+must exclude any run with that mode or eligibility marker; a native receipt
+left by an interrupted collector must never override the startup marker.
+
+The wrapper preserves the real result as an allowlisted `workload_sample`,
+target outcome/timestamps and numeric counters; native `status.json` remains
+unchanged. Only a zero collector exit with a finalized, identity-verified,
+cleaned-up receipt, a written status receipt, and all 159 tests passed reaches
+the deliberate exit **86**. `injected_failure=true` identifies that path.
+This exit occurs after collector finalization but before the unchanged
+always-cleanup/upload sequence.
+
+A natural collector/workload failure keeps its native nonzero exit and
+`injected_failure=false`; it is control evidence, not a baseline reproduction.
+A zero exit with missing, malformed or incomplete finalization fails closed
+with exit 1, without claiming injection. Always-cleanup restores a minimal
+non-sample receipt if the wrapper was interrupted before projection.
+Setup failures retain the startup non-sample marker. The four-file upload
+allowlist and seven-day retention are unchanged.
+
 ## Diagnostic overlay
 
 The incident checkout must initially be clean. The helper applies a separately
@@ -166,7 +197,8 @@ git --no-pager diff --check
 ```
 
 The offline suite exercises routing, linked full-project TRX admission,
-negative/zero cases, boundedness and failure retention; it is not automatically
+negative/zero cases, boundedness, real-helper result replay and the control's
+actual workflow shell/admission conditions; it is not automatically
 executed by regular CI. All files remain covered by the existing workflow
 infrastructure selection rule. This manual diagnostic lane is not a new
 regular-product test target.
