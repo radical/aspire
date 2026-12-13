@@ -7,7 +7,7 @@ Whether you want to contribute to Aspire, or just use the latest build of Aspire
 ### Docker Desktop
 * [Windows](https://docs.docker.com/desktop/install/windows-install/)
 * [MacOS X](https://docs.docker.com/desktop/install/mac-install/)
-* [Linux](https://docs.docker.com/desktop/install/linux-install/)
+* [Linux](https://docs.docker.com/desktop/setup/install/linux/)
 
 ### Podman
 * [Windows](https://podman.io/docs/installation#windows)
