@@ -88,6 +88,42 @@ namespace Aspire.Hosting.Testing.Properties {
         }
 
         /// <summary>
+        ///   Looks up a localized string similar to Container '{0}' is persistent. Call WithLifetime(ContainerLifetime.Session) before using WithEphemeralVolumes..
+        /// </summary>
+        internal static string EphemeralVolumesPersistentContainerExceptionMessage {
+            get {
+                return ResourceManager.GetString("EphemeralVolumesPersistentContainerExceptionMessage", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Volume '{0}' on container '{1}' is read-only. Anonymous volumes must be writable. Remove the read-only mount before using WithEphemeralVolumes..
+        /// </summary>
+        internal static string EphemeralVolumesReadOnlyExceptionMessage {
+            get {
+                return ResourceManager.GetString("EphemeralVolumesReadOnlyExceptionMessage", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Volume '{0}' on container '{1}' is also mounted by resource '{2}'. Use separate volumes before calling WithEphemeralVolumes..
+        /// </summary>
+        internal static string EphemeralVolumesSharedExceptionMessage {
+            get {
+                return ResourceManager.GetString("EphemeralVolumesSharedExceptionMessage", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to The testing builder requested operation '{0}', but the AppHost configuration specifies '{1}'. Remove the conflicting operation or publisher setting, or set DistributedApplicationTestingBuilderOptions.Operation to match..
+        /// </summary>
+        internal static string TestingOperationConflictExceptionMessage {
+            get {
+                return ResourceManager.GetString("TestingOperationConflictExceptionMessage", resourceCulture);
+            }
+        }
+
+        /// <summary>
         ///   Looks up a localized string similar to The application must be started before retrieving the dashboard URL..
         /// </summary>
         internal static string DashboardUrlApplicationNotStartedExceptionMessage {

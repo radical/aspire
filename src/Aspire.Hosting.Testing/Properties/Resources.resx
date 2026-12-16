@@ -135,6 +135,18 @@
   <data name="DashboardTestingPublishModeExceptionMessage" xml:space="preserve">
     <value>Dashboard testing is not supported in publish mode.</value>
   </data>
+  <data name="EphemeralVolumesPersistentContainerExceptionMessage" xml:space="preserve">
+    <value>Container '{0}' is persistent. Call WithLifetime(ContainerLifetime.Session) before using WithEphemeralVolumes.</value>
+  </data>
+  <data name="EphemeralVolumesReadOnlyExceptionMessage" xml:space="preserve">
+    <value>Volume '{0}' on container '{1}' is read-only. Anonymous volumes must be writable. Remove the read-only mount before using WithEphemeralVolumes.</value>
+  </data>
+  <data name="EphemeralVolumesSharedExceptionMessage" xml:space="preserve">
+    <value>Volume '{0}' on container '{1}' is also mounted by resource '{2}'. Use separate volumes before calling WithEphemeralVolumes.</value>
+  </data>
+  <data name="TestingOperationConflictExceptionMessage" xml:space="preserve">
+    <value>The testing builder requested operation '{0}', but the AppHost configuration specifies '{1}'. Remove the conflicting operation or publisher setting, or set DistributedApplicationTestingBuilderOptions.Operation to match.</value>
+  </data>
   <data name="EndpointForResourceNotFoundExceptionMessage" xml:space="preserve">
     <value>Endpoint '{0}' for resource '{1}' not found.</value>
   </data>

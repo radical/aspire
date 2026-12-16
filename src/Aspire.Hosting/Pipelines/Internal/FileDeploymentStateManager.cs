@@ -20,7 +20,8 @@ internal sealed partial class FileDeploymentStateManager(
     ILogger<FileDeploymentStateManager> logger,
     IConfiguration configuration,
     IHostEnvironment hostEnvironment,
-    IOptions<PipelineOptions> pipelineOptions) : DeploymentStateManagerBase<FileDeploymentStateManager>(logger)
+    IOptions<PipelineOptions> pipelineOptions,
+    TestingHostOverrides? testingOverrides = null) : DeploymentStateManagerBase<FileDeploymentStateManager>(logger)
 {
     private const string ClaimedSectionsProperty = "ClaimedSections";
     private const string CurrentStateProperty = "CurrentState";
@@ -61,7 +62,7 @@ internal sealed partial class FileDeploymentStateManager(
     /// <inheritdoc/>
     protected override string? GetStatePath()
     {
-        var currentStatePath = GetStatePath(configuration, GetDeploymentStatePathSha(configuration), hostEnvironment.EnvironmentName);
+        var currentStatePath = GetCanonicalStatePath();
         if (currentStatePath is null ||
             File.Exists(currentStatePath) ||
             File.Exists(GetMigrationStatePath(currentStatePath)))
@@ -69,15 +70,17 @@ internal sealed partial class FileDeploymentStateManager(
             return currentStatePath;
         }
 
-        var legacyStatePath = GetStatePath(configuration, configuration["AppHost:LegacyDeploymentStatePathSha256"], hostEnvironment.EnvironmentName);
+        var legacyStatePath = GetLegacyStatePath();
         return legacyStatePath is not null && File.Exists(legacyStatePath)
             ? legacyStatePath
             : currentStatePath;
     }
 
-    private string? GetCanonicalStatePath() => GetStatePath(configuration, GetDeploymentStatePathSha(configuration), hostEnvironment.EnvironmentName);
+    private string? GetCanonicalStatePath() => GetStatePath(configuration, GetDeploymentStatePathSha(configuration), hostEnvironment.EnvironmentName, testingOverrides?.StateRoot);
 
-    private string? GetLegacyStatePath() => GetStatePath(configuration, configuration["AppHost:LegacyDeploymentStatePathSha256"], hostEnvironment.EnvironmentName);
+    private string? GetLegacyStatePath() => testingOverrides?.StateRoot is null
+        ? GetStatePath(configuration, configuration["AppHost:LegacyDeploymentStatePathSha256"], hostEnvironment.EnvironmentName)
+        : null;
 
     private static string? GetDeploymentStatePathSha(IConfiguration configuration)
         => configuration["AppHost:DeploymentStatePathSha256"] ?? configuration["AppHost:PathSha256"];
@@ -190,9 +193,9 @@ internal sealed partial class FileDeploymentStateManager(
         return effectiveState;
     }
 
-    internal static string? GetStatePath(IConfiguration configuration, string? appHostSha, string environmentName)
+    internal static string? GetStatePath(IConfiguration configuration, string? appHostSha, string environmentName, string? isolatedStatePath = null)
     {
-        if (string.IsNullOrEmpty(appHostSha))
+        if (isolatedStatePath is null && string.IsNullOrEmpty(appHostSha))
         {
             return null;
         }
@@ -206,6 +209,12 @@ internal sealed partial class FileDeploymentStateManager(
             throw new ArgumentException($"The environment name '{environment}' contains invalid characters. Environment names must only contain alphanumeric characters, underscores, and hyphens ([a-zA-Z0-9_-]+).", nameof(environmentName));
         }
 
+        if (isolatedStatePath is not null)
+        {
+            // Each private root already identifies one AppHost; a configurable identity is unnecessary.
+            return Path.Combine(isolatedStatePath, "deployments", $"{environment}.json");
+        }
+
         var aspireHome = configuration[KnownConfigNames.AspireHome];
         if (string.IsNullOrWhiteSpace(aspireHome))
         {
@@ -217,7 +226,7 @@ internal sealed partial class FileDeploymentStateManager(
         var aspireDir = Path.Combine(
             aspireHome,
             "deployments",
-            appHostSha
+            appHostSha!
         );
 
         return Path.Combine(aspireDir, $"{environment}.json");

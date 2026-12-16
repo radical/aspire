@@ -1,7 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#if ASPIRE_HOSTING_TESTING
+namespace Aspire.Hosting.Testing.Linked;
+#else
 namespace Aspire.Hosting;
+#endif
 
 /// <summary>
 /// Provides constants for well-known ASP.NET Core configuration names.

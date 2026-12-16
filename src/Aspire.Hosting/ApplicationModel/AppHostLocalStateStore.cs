@@ -24,20 +24,22 @@ internal sealed class AppHostLocalStateStore
     private readonly string? _lockPath;
     private int _diskAccessDisabled;
 
-    public AppHostLocalStateStore(IConfiguration configuration, ILogger<AppHostLocalStateStore> logger)
-        : this(configuration, logger, s_lockTimeout)
+    public AppHostLocalStateStore(IConfiguration configuration, ILogger<AppHostLocalStateStore> logger, TestingHostOverrides? testingOverrides = null)
+        : this(configuration, logger, s_lockTimeout, testingOverrides)
     {
     }
 
     internal AppHostLocalStateStore(
         IConfiguration configuration,
         ILogger<AppHostLocalStateStore> logger,
-        TimeSpan lockTimeout)
+        TimeSpan lockTimeout,
+        TestingHostOverrides? testingOverrides = null)
     {
         _logger = logger;
         _lockTimeout = lockTimeout;
 
-        if (configuration["AppHost:Directory"] is not { Length: > 0 } appHostDirectory)
+        var isolatedStatePath = testingOverrides?.StateRoot;
+        if ((isolatedStatePath ?? configuration["AppHost:Directory"]) is not { Length: > 0 } appHostDirectory)
         {
             return;
         }
@@ -51,7 +53,9 @@ internal sealed class AppHostLocalStateStore
             ?? configuration[KnownConfigNames.DcpWorkloadId]
             ?? Path.GetFullPath(appHostDirectory);
         var identityHash = Convert.ToHexString(XxHash3.Hash(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant();
-        _stateDirectory = Path.Combine(appHostDirectory, ".aspire", "state");
+        _stateDirectory = isolatedStatePath is null
+            ? Path.Combine(appHostDirectory, ".aspire", "state")
+            : Path.Combine(isolatedStatePath, "state");
         _statePath = Path.Combine(_stateDirectory, $"{identityHash}.json");
         _lockPath = _statePath + ".lock";
     }

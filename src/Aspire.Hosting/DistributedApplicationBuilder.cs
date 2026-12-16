@@ -216,16 +216,34 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
         innerBuilderOptions.Configuration = configuration;
 
         LogBuilderConstructing(options, innerBuilderOptions);
+        var testingOverrides = options.TestingOverrides;
+        var isolatedStatePath = testingOverrides?.StateRoot;
         _innerBuilder = new HostApplicationBuilder(innerBuilderOptions);
 
-        var configuredUserSecretsId = GetAspirePrefixedConfigurationValue(_innerBuilder.Configuration, KnownConfigNames.AspireUserSecretsId, aspireEnvironmentProvider);
-        var configuredAspireSecretsFile = GetAspirePrefixedConfigurationValue(_innerBuilder.Configuration, KnownConfigNames.AspireSecretsFile, aspireEnvironmentProvider);
-        var userSecretsId = ResolveUserSecretsId(AppHostAssembly, _innerBuilder.Configuration, aspireEnvironmentProvider);
-        var legacyUserSecretsFilePath = ResolveLegacyUserSecretsFilePath(userSecretsId);
-        var aspireSecretsFilePath = ResolveAspireSecretsFilePath(configuredAspireSecretsFile, userSecretsId, _innerBuilder.Environment.EnvironmentName);
+        string? legacyUserSecretsFilePath = null;
+        string? aspireSecretsFilePath;
         var isDevelopment = _innerBuilder.Environment.IsDevelopment();
-        AddConfiguredUserSecrets(_innerBuilder.Configuration, AppHostAssembly, configuredUserSecretsId, isDevelopment);
-        ImportLegacyUserSecretsIfNeeded(legacyUserSecretsFilePath, aspireSecretsFilePath, isDevelopment);
+        if (isolatedStatePath is not null)
+        {
+            // Drop the default provider before Aspire consumes configuration, and don't pass
+            // any developer secrets path to the isolated secrets manager.
+            if (isDevelopment && !innerBuilderOptions.DisableDefaults)
+            {
+                RemoveUserSecretsSource(_innerBuilder.Configuration, AppHostAssembly?.GetCustomAttribute<UserSecretsIdAttribute>()?.UserSecretsId);
+            }
+
+            aspireSecretsFilePath = Path.Combine(isolatedStatePath, "secrets.json");
+        }
+        else
+        {
+            var configuredUserSecretsId = GetAspirePrefixedConfigurationValue(_innerBuilder.Configuration, KnownConfigNames.AspireUserSecretsId, aspireEnvironmentProvider);
+            var configuredAspireSecretsFile = GetAspirePrefixedConfigurationValue(_innerBuilder.Configuration, KnownConfigNames.AspireSecretsFile, aspireEnvironmentProvider);
+            var userSecretsId = ResolveUserSecretsId(AppHostAssembly, _innerBuilder.Configuration, aspireEnvironmentProvider);
+            legacyUserSecretsFilePath = ResolveLegacyUserSecretsFilePath(userSecretsId);
+            aspireSecretsFilePath = ResolveAspireSecretsFilePath(configuredAspireSecretsFile, userSecretsId, _innerBuilder.Environment.EnvironmentName);
+            AddConfiguredUserSecrets(_innerBuilder.Configuration, AppHostAssembly, configuredUserSecretsId, isDevelopment);
+            ImportLegacyUserSecretsIfNeeded(legacyUserSecretsFilePath, aspireSecretsFilePath, isDevelopment);
+        }
         AddConfiguredAspireSecretsFile(_innerBuilder.Configuration, aspireSecretsFilePath);
 
         _innerBuilder.Services.AddSingleton(TimeProvider.System);
@@ -285,9 +303,20 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
         var appHostFilePath = options.AppHostFilePath;
 
         var assemblyMetadata = AppHostAssembly?.GetCustomAttributes<AssemblyMetadataAttribute>();
-        var aspireDir = ResolveAspireStorePath(assemblyMetadata, AppHostDirectory);
+        var aspireDir = isolatedStatePath is not null
+            ? Path.Combine(isolatedStatePath, "store")
+            : ResolveAspireStorePath(assemblyMetadata, AppHostDirectory);
 
         ConfigurePipelineOptions(options);
+        if (isolatedStatePath is not null)
+        {
+            // Append a separate command-line source after processing the AppHost's arguments.
+            // A trailing switch without a value can consume the next argument in the .NET
+            // command-line provider; it must not be able to consume an isolation override.
+            _innerBuilder.Configuration.AddCommandLine(
+                [$"--{AspireStore.AspireStorePathKeyName}={aspireDir}", $"--{KnownConfigNames.AspireSecretsFile}={aspireSecretsFilePath}"]);
+        }
+        testingOverrides?.ConfigureOperation?.Invoke(_innerBuilder.Configuration);
 
         // Compute the dashboard application name - use DashboardApplicationName if set for file-based apps,
         // otherwise fall back to the environment's ApplicationName
@@ -387,7 +416,12 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
         // This must happen before command line args are added so they can override saved state
         if (ExecutionContext.IsPublishMode)
         {
-            LoadDeploymentState(deploymentStatePathSha, legacyDeploymentStatePathSha);
+            LoadDeploymentState(deploymentStatePathSha, legacyDeploymentStatePathSha, isolatedStatePath);
+        }
+
+        if (testingOverrides is not null)
+        {
+            _innerBuilder.Services.AddSingleton(testingOverrides);
         }
 
         // Core things
@@ -454,16 +488,17 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
         });
         _innerBuilder.Services.AddSingleton<IAspireStore, AspireStore>(sp =>
         {
-            var configuration = sp.GetRequiredService<IConfiguration>();
-            var aspireDir = configuration[AspireStore.AspireStorePathKeyName];
+            var storePath = isolatedStatePath is null
+                ? sp.GetRequiredService<IConfiguration>()[AspireStore.AspireStorePathKeyName]
+                : aspireDir;
 
-            if (string.IsNullOrWhiteSpace(aspireDir))
+            if (string.IsNullOrWhiteSpace(storePath))
             {
                 throw new InvalidOperationException($"Could not determine an appropriate location for local storage. Set the {AspireStore.AspireStorePathKeyName} setting to a folder where the App Host content should be stored.");
             }
 
             var directoryService = sp.GetRequiredService<IFileSystemService>();
-            return new AspireStore(Path.Combine(aspireDir, ".aspire"), directoryService);
+            return new AspireStore(Path.Combine(storePath, ".aspire"), directoryService);
         });
 #pragma warning disable ASPIRECERTIFICATES001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
         _innerBuilder.Services.AddSingleton<IDeveloperCertificateService, DeveloperCertificateService>();
@@ -1206,7 +1241,8 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
     /// </summary>
     /// <param name="appHostSha">The current SHA hash of the app host.</param>
     /// <param name="legacyAppHostSha">The previous SHA hash used for source-file AppHosts.</param>
-    private void LoadDeploymentState(string appHostSha, string? legacyAppHostSha)
+    /// <param name="isolatedStatePath">The private state root, if this is an isolated test application.</param>
+    private void LoadDeploymentState(string appHostSha, string? legacyAppHostSha, string? isolatedStatePath)
     {
         // Only load if ClearCache is false
         var clearCache = _innerBuilder.Configuration.GetValue<bool>("Pipeline:ClearCache");
@@ -1225,8 +1261,9 @@ public class DistributedApplicationBuilder : IDistributedApplicationBuilder
             var deploymentStatePath = FileDeploymentStateManager.GetStatePath(
                 _innerBuilder.Configuration,
                 appHostSha,
-                environment)!;
-            var legacyDeploymentStatePath = string.IsNullOrEmpty(legacyAppHostSha)
+                environment,
+                isolatedStatePath)!;
+            var legacyDeploymentStatePath = isolatedStatePath is not null || string.IsNullOrEmpty(legacyAppHostSha)
                 ? null
                 : FileDeploymentStateManager.GetStatePath(
                     _innerBuilder.Configuration,

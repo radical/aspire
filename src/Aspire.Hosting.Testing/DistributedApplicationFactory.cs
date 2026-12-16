@@ -7,8 +7,11 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
-
 namespace Aspire.Hosting.Testing;
+
+using KnownAspNetCoreConfigNames = Linked.KnownAspNetCoreConfigNames;
+using KnownConfigNames = Linked.KnownConfigNames;
+using LaunchSettingsReader = Linked.LaunchSettingsReader;
 
 /// <summary>
 /// Factory for creating a distributed application for testing.
@@ -25,11 +28,16 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
     private readonly TaskCompletionSource _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<DistributedApplicationBuilder> _builderTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<DistributedApplication> _appTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<DistributedApplication?> _constructionCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _disposingCts = new();
     private TimeSpan _shutdownTimeout = TimeSpan.FromSeconds(10);
     private readonly object _lockObj = new();
     private bool _entryPointStarted;
     private IHostApplicationLifetime? _hostApplicationLifetime;
+    private TaskCompletionSource? _hostDisposalCompleted;
+    private IHost? _constructedHost;
+
+    internal virtual bool OwnsIsolatedHostState => false;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DistributedApplicationFactory"/> class.
@@ -373,6 +381,7 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
             {
                 if (!_entryPointStarted)
                 {
+                    ObjectDisposedException.ThrowIf(OwnsIsolatedHostState && _disposingCts.IsCancellationRequested, this);
                     if (entryPoint.Assembly.EntryPoint == null)
                     {
                         throw new InvalidOperationException($"Assembly of specified type {entryPoint.Name} does not have an entry point.");
@@ -450,10 +459,24 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
             _exitTcs.TrySetException(exception);
             OnException(exception);
         }
+
+        if (OwnsIsolatedHostState)
+        {
+            // The public BuildAsync wait may already be canceled, but the host still needs disposal.
+            _constructionCompleted.TrySetResult(app);
+            ObjectDisposedException.ThrowIf(_disposingCts.IsCancellationRequested, this);
+        }
     }
 
     private void OnEntryPointExit(Exception? exception)
     {
+        if (OwnsIsolatedHostState)
+        {
+            // Only the actual entry-point exit proves no host can be published. A caller's
+            // cancellation (or the timeout waiting for Build) does not stop that thread.
+            _constructionCompleted.TrySetResult(null);
+        }
+
         if (exception is not null)
         {
             _exitTcs.TrySetException(exception);
@@ -495,6 +518,98 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
 
     /// <inheritdoc/>
     public virtual void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    internal async ValueTask DisposeIsolatedAsync(Action deleteState)
+    {
+        OnDisposed();
+        _appTcs.TrySetCanceled();
+
+        lock (_lockObj)
+        {
+            if (!_entryPointStarted)
+            {
+                _constructionCompleted.TrySetResult(null);
+            }
+        }
+
+        var cleanup = Task.Run(async () =>
+        {
+            try
+            {
+                var app = await _constructionCompleted.Task.ConfigureAwait(false);
+                // An IHost can be created before DistributedApplication.Build publishes the app.
+                if ((app as IHost ?? _constructedHost) is { } host)
+                {
+                    await StopAndDisposeIsolatedHostAsync(host).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                deleteState();
+            }
+        });
+
+        // Only the caller's wait is bounded; a hosted service can still be using the private state.
+        using var timeout = new CancellationTokenSource(_shutdownTimeout);
+        try
+        {
+            await cleanup.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            _ = ObserveLateCleanupAsync(cleanup);
+        }
+
+        static async Task ObserveLateCleanupAsync(Task cleanup)
+        {
+            try
+            {
+                await cleanup.ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine(exception);
+            }
+        }
+    }
+
+    private async Task StopAndDisposeIsolatedHostAsync(IHost host)
+    {
+        using var applicationStartedRegistration = _hostApplicationLifetime?.ApplicationStarted.Register(
+            static state => ((IHostApplicationLifetime)state!).StopApplication(), _hostApplicationLifetime);
+
+        try
+        {
+            await host.StopAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation during host shutdown is expected.
+        }
+        finally
+        {
+            try
+            {
+                if (host is IAsyncDisposable disposable)
+                {
+                    await disposable.DisposeAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    host.Dispose();
+                }
+            }
+            finally
+            {
+                // The entry point may already be disposing its host. The wrapper avoids
+                // reentrant disposal; wait here for that original call to finish.
+                if (Volatile.Read(ref _hostDisposalCompleted) is { } hostDisposal)
+                {
+                    await hostDisposal.Task.ConfigureAwait(false);
+                }
+            }
+        }
+    }
 
     /// <inheritdoc/>
     public virtual async ValueTask DisposeAsync()
@@ -569,17 +684,35 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
         applicationBuilder.Services.Add(interceptedDescriptor);
 
         // Add a non-keyed registration which resolved the keyed registration, enabling interception.
-        applicationBuilder.Services.AddSingleton<IHost>(sp => new ObservedHost(sp.GetRequiredKeyedService<IHost>(this), this));
+        applicationBuilder.Services.AddSingleton<IHost>(sp =>
+        {
+            var host = new ObservedHost(sp.GetRequiredKeyedService<IHost>(this), this);
+            if (OwnsIsolatedHostState)
+            {
+                _constructedHost = host;
+            }
+
+            return host;
+        });
     }
 
     private sealed class ObservedHost(IHost innerHost, DistributedApplicationFactory appFactory) : IHost, IAsyncDisposable
     {
+        private readonly SemaphoreSlim? _startGate = appFactory.OwnsIsolatedHostState ? new(1) : null;
+        private readonly object _stopLock = new();
         private bool _disposing;
+        private Task? _stopTask;
 
         public IServiceProvider Services => innerHost.Services;
 
         public void Dispose()
         {
+            if (appFactory.OwnsIsolatedHostState)
+            {
+                DisposeAsync().AsTask().GetAwaiter().GetResult();
+                return;
+            }
+
             if (_disposing)
             {
                 return;
@@ -592,6 +725,33 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
         /// <inheritdoc/>
         public async ValueTask DisposeAsync()
         {
+            if (appFactory.OwnsIsolatedHostState)
+            {
+                var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (Interlocked.CompareExchange(ref appFactory._hostDisposalCompleted, completed, null) is not null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (innerHost is IAsyncDisposable disposable)
+                    {
+                        await disposable.DisposeAsync().ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        innerHost.Dispose();
+                    }
+                }
+                finally
+                {
+                    completed.TrySetResult();
+                }
+
+                return;
+            }
+
             if (_disposing)
             {
                 return;
@@ -613,7 +773,24 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
             try
             {
                 using var linkedToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, appFactory._disposingCts.Token);
-                await innerHost.StartAsync(linkedToken.Token).ConfigureAwait(false);
+                if (_startGate is null)
+                {
+                    await innerHost.StartAsync(linkedToken.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _startGate.WaitAsync(linkedToken.Token).ConfigureAwait(false);
+                    try
+                    {
+                        linkedToken.Token.ThrowIfCancellationRequested();
+                        await innerHost.StartAsync(linkedToken.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _startGate.Release();
+                    }
+                }
+
                 appFactory._startedTcs.TrySetResult();
             }
             catch (Exception exception)
@@ -625,9 +802,36 @@ public class DistributedApplicationFactory(Type entryPoint, string[] args) : IDi
 
         public async Task StopAsync(CancellationToken cancellationToken = default)
         {
-            // The cancellation token is passed as-is here to give the host a chance to stop gracefully.
-            // Internally, in the host itself, the value of HostOptions.ShutdownTimeout limits how long the host has to stop gracefully.
-            await innerHost.StopAsync(cancellationToken).ConfigureAwait(false);
+            if (_startGate is not { } startGate)
+            {
+                // The underlying host uses HostOptions.ShutdownTimeout to stop gracefully.
+                await innerHost.StopAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            // Both the entry point's WaitForShutdownAsync and the factory can request a stop.
+            Task stopTask;
+            lock (_stopLock)
+            {
+                stopTask = _stopTask ??= StopIsolatedAsync(startGate, cancellationToken);
+            }
+
+            await stopTask.ConfigureAwait(false);
+        }
+
+        private async Task StopIsolatedAsync(SemaphoreSlim startGate, CancellationToken cancellationToken)
+        {
+            // Leave the lock before invoking any user shutdown callbacks.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            await startGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await innerHost.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                startGate.Release();
+            }
         }
     }
 }

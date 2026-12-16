@@ -38,6 +38,7 @@ internal sealed class DcpHost
     private readonly TimeProvider _timeProvider;
     private readonly IDeveloperCertificateService _developerCertificateService;
     private readonly IConfiguration _configuration;
+    private readonly bool _isolateAppHostState;
     private readonly CancellationTokenSource _shutdownCts = new();
     private string? _dcpTlsCertThumbprint;
     private string? _dcpTlsCertFile;
@@ -55,8 +56,10 @@ internal sealed class DcpHost
         DistributedApplicationModel applicationModel,
         TimeProvider timeProvider,
         IDeveloperCertificateService developerCertificateService,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        TestingHostOverrides? testingOverrides = null)
     {
+        _isolateAppHostState = testingOverrides?.StateRoot is not null;
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<DcpHost>();
         _dcpOptions = dcpOptions.Value;
@@ -366,7 +369,8 @@ internal sealed class DcpHost
         {
             var key = de.Key?.ToString();
             var val = de.Value?.ToString();
-            if (key is not null && val is not null && !DcpEnvironmentVariables.IsExcluded(key))
+            if (key is not null && val is not null && !DcpEnvironmentVariables.IsExcluded(key) &&
+                !(_isolateAppHostState && IsAppHostSecretsVariable(key)))
             {
                 dcpProcessSpec.EnvironmentVariables[key] = val;
             }
@@ -399,6 +403,11 @@ internal sealed class DcpHost
 
         return dcpProcessSpec;
     }
+
+    private static bool IsAppHostSecretsVariable(string key) =>
+        // A child AppHost must not use the parent's developer secrets or share the test's temporary file.
+        string.Equals(key, KnownConfigNames.AspireSecretsFile, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(key, KnownConfigNames.AspireUserSecretsId, StringComparison.OrdinalIgnoreCase);
 
     private void ConfigureBundledConPty(IDictionary<string, string> environmentVariables)
     {

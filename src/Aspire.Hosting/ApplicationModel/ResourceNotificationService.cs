@@ -6,9 +6,12 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading.Channels;
 using Aspire.Dashboard.Model;
+using Aspire.Hosting.Backchannel;
 using Aspire.Hosting.Diagnostics;
+using Aspire.Shared.ConsoleLogs;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -29,6 +32,8 @@ public class ResourceNotificationService : IDisposable
     private readonly IServiceProvider _serviceProvider;
     private readonly CancellationTokenSource _disposing = new();
     private readonly ResourceLoggerService _resourceLoggerService;
+    private readonly int _waitCancellationLogLineCount;
+    private readonly SecretRedactionHistory? _secretRedactionHistory;
     private readonly TaskCompletionSource _initialStatesPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private Action<ResourceEvent, string?>? OnResourceUpdated { get; set; }
@@ -75,7 +80,16 @@ public class ResourceNotificationService : IDisposable
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _serviceProvider = serviceProvider;
         _resourceLoggerService = resourceLoggerService ?? throw new ArgumentNullException(nameof(resourceLoggerService));
-        DefaultWaitBehavior = serviceProvider.GetService<IOptions<ResourceNotificationServiceOptions>>()?.Value.DefaultWaitBehavior ?? WaitBehavior.StopOnResourceUnavailable;
+        var options = serviceProvider.GetService<IOptions<ResourceNotificationServiceOptions>>()?.Value;
+        DefaultWaitBehavior = options?.DefaultWaitBehavior ?? WaitBehavior.StopOnResourceUnavailable;
+#pragma warning disable ASPIRERESOURCEWAIT001 // Applies the opt-in wait cancellation diagnostics.
+        _waitCancellationLogLineCount = options?.WaitCancellationLogLineCount ?? 0;
+#pragma warning restore ASPIRERESOURCEWAIT001
+        if (_waitCancellationLogLineCount > 0)
+        {
+            // A cancellation can occur while the service provider is being disposed.
+            _secretRedactionHistory = serviceProvider.GetService<SecretRedactionHistory>();
+        }
 
         // The IHostApplicationLifetime parameter is not used anymore, but we keep it for backwards compatibility.
         // Notification updates will be cancelled when the service is disposed.
@@ -1560,8 +1574,9 @@ public class ResourceNotificationService : IDisposable
 
     private string BuildCancellationErrorMessage(string cancellationMessage, string resourceName)
     {
-        var error = new System.Text.StringBuilder()
+        var error = new StringBuilder()
             .AppendLine(cancellationMessage);
+        string[]? waitingFor = null;
 
         void WriteValue(string label, object? value)
         {
@@ -1614,7 +1629,7 @@ public class ResourceNotificationService : IDisposable
                 }
             }
 
-            if (TryGetWaitingForDependencies(snapshot.Properties, out var waitingFor))
+            if (TryGetWaitingForDependencies(snapshot.Properties, out waitingFor))
             {
                 error.AppendLine("- Waiting For:");
                 foreach (var dependencyName in waitingFor)
@@ -1641,7 +1656,121 @@ public class ResourceNotificationService : IDisposable
             error.AppendLine(CultureInfo.InvariantCulture, $"Unable to retrieve current state for resource '{resourceName}'.");
         }
 
+        if (_waitCancellationLogLineCount > 0)
+        {
+            const int maxDependencies = 5;
+            var snapshots = new List<CapturedResourceLogs> { CaptureRecentLogs(resourceName) };
+            foreach (var dependencyName in (waitingFor ?? []).Take(maxDependencies))
+            {
+                snapshots.Add(CaptureRecentLogs(dependencyName));
+            }
+
+            // Resolution records a secret before a resource can log it. Snapshot history after all
+            // sources so history also covers a secret first used while the snapshots were taken.
+            var secrets = GetLogRedactionValues();
+            foreach (var snapshot in snapshots)
+            {
+                AppendRecentLogs(error, snapshot, secrets);
+            }
+
+            if (waitingFor is { Length: > maxDependencies })
+            {
+                error.AppendLine(CultureInfo.InvariantCulture, $"  Recent logs omitted for {waitingFor.Length - maxDependencies} additional dependencies.");
+            }
+        }
+
         return error.ToString().TrimEnd();
+    }
+
+    private CapturedResourceLogs CaptureRecentLogs(string resourceName)
+    {
+        var entries = _resourceLoggerService.GetRecentLogEntries(resourceName, _waitCancellationLogLineCount, out var hasSubscribers);
+        return new(resourceName, entries, hasSubscribers);
+    }
+
+    private HashSet<string>? GetLogRedactionValues()
+    {
+        var values = _secretRedactionHistory?.AddValuesAndSnapshot([]);
+        if (values is null)
+        {
+            return null;
+        }
+
+        char[] lineBreaks = ['\r', '\n', '\u0085', '\u2028', '\u2029'];
+        foreach (var secret in values.Where(secret => secret.AsSpan().IndexOfAny(lineBreaks) >= 0).ToArray())
+        {
+            // Console sources split multiline values into entries. Avoid masking common short
+            // fragments while still redacting the complete secret when one entry contains it.
+            values.UnionWith(secret.Split(lineBreaks, StringSplitOptions.TrimEntries).Where(fragment => fragment.Length >= 8));
+        }
+
+        return values;
+    }
+
+    private void AppendRecentLogs(StringBuilder error, CapturedResourceLogs snapshot, HashSet<string>? secrets)
+    {
+        const int maxSectionBytes = 5 * 1024;
+        const string budgetReached = "  (older lines omitted: byte limit reached)";
+        var heading = FormattableString.Invariant($"- Recent Logs (last {_waitCancellationLogLineCount} lines): {FormatLogLine(snapshot.ResourceName, secrets)}");
+        error.AppendLine(heading);
+
+        var entries = snapshot.Entries;
+        if (entries.Count == 0)
+        {
+            error.AppendLine(snapshot.HasSubscribers
+                ? "  No logs were captured."
+                : "  No logs were captured. Container and process logs are not retained without a subscriber.");
+            return;
+        }
+
+        // Give every resource its own budget so a noisy target cannot crowd out dependency logs.
+        var remainingBytes = maxSectionBytes - Encoding.UTF8.GetByteCount(heading) - budgetReached.Length - 2 * Environment.NewLine.Length;
+        var lines = new Stack<string>();
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            var line = FormatLogLine(entries[i].GetStrippedLogContent() ?? string.Empty, secrets);
+            remainingBytes -= Encoding.UTF8.GetByteCount(line) + 2 + Environment.NewLine.Length;
+            if (remainingBytes < 0)
+            {
+                error.AppendLine(budgetReached);
+                break;
+            }
+
+            lines.Push(line);
+        }
+
+        foreach (var line in lines)
+        {
+            error.Append("  ").AppendLine(line);
+        }
+    }
+
+    private readonly record struct CapturedResourceLogs(string ResourceName, IReadOnlyList<LogEntry> Entries, bool HasSubscribers);
+
+    private static string FormatLogLine(string text, HashSet<string>? secrets)
+    {
+        const int maxLineLength = 512;
+        const string truncated = "...";
+        var visibleLength = text.Length > maxLineLength ? maxLineLength - truncated.Length : text.Length;
+
+        if (secrets is not null)
+        {
+            foreach (var secret in secrets)
+            {
+                // Check matches starting in the visible text before truncation, including values
+                // that cross the output boundary. Redacting the full entry also handles overlaps.
+                var examinedLength = visibleLength + Math.Min(text.Length - visibleLength, secret.Length);
+                if (secret.Length > 0 &&
+                    text.AsSpan(0, examinedLength).IndexOf(secret.AsSpan(), StringComparison.Ordinal) is >= 0 and var index &&
+                    index < visibleLength)
+                {
+                    return "[REDACTED]";
+                }
+            }
+        }
+
+        var line = text[..visibleLength].Replace('\r', ' ').Replace('\n', ' ').Replace('\u0085', ' ').Replace('\u2028', ' ').Replace('\u2029', ' ');
+        return visibleLength < text.Length ? line + truncated : line;
     }
 
     private static bool TryGetWaitingForDependencies(ImmutableArray<ResourcePropertySnapshot> properties, [NotNullWhen(true)] out string[]? dependencies)
@@ -1763,4 +1892,29 @@ public sealed class ResourceNotificationServiceOptions
     /// The default behavior to use when waiting for dependencies.
     /// </summary>
     public WaitBehavior DefaultWaitBehavior { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of recently captured log lines to include per resource in a wait
+    /// cancellation exception. The default is <c>0</c>, which disables this diagnostic.
+    /// </summary>
+    /// <value>A number from 0 through 100.</value>
+    /// <remarks>
+    /// Only logs already captured in memory are included. The testing builder enables resource logging by
+    /// default; otherwise, container and process logs are retained in memory only while there is a subscriber.
+    /// Output is limited to the target and up to five pending dependencies, 512 characters per log line,
+    /// and 5 KiB of UTF-8 text per resource. Known secret values and their individual lines of at
+    /// least eight characters are redacted, but logs may still contain sensitive data.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is less than 0 or greater than 100.</exception>
+    [Experimental("ASPIRERESOURCEWAIT001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+    public int WaitCancellationLogLineCount
+    {
+        get;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 100);
+            field = value;
+        }
+    }
 }

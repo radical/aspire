@@ -4,7 +4,11 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+#if ASPIRE_HOSTING_TESTING
+namespace Aspire.Hosting.Testing.Linked;
+#else
 namespace Aspire.Hosting;
+#endif
 
 [JsonSerializable(typeof(LaunchSettings))]
 [JsonSourceGenerationOptions(ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)]

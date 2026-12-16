@@ -3,15 +3,20 @@
 
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Reflection;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Eventing;
 using Aspire.Hosting.Pipelines;
+using Aspire.Shared;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-
 namespace Aspire.Hosting.Testing;
+
+using KnownAspNetCoreConfigNames = Linked.KnownAspNetCoreConfigNames;
+using KnownConfigNames = Linked.KnownConfigNames;
+using TokenGenerator = Linked.TokenGenerator;
 
 /// <summary>
 /// Methods for creating distributed application instances for testing purposes.
@@ -52,7 +57,8 @@ public static class DistributedApplicationTestingBuilder
     /// </exception>
     /// <exception cref="ArgumentException">Thrown when <paramref name="args"/> contains an empty value.</exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode.
+    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode,
+    /// or when <see cref="DistributedApplicationTestingBuilderOptions.Operation"/> conflicts with AppHost configuration.
     /// </exception>
     /// <remarks>
     /// The <paramref name="args"/> parameter is required so calls such as <c>CreateAsync&lt;TEntryPoint&gt;(default)</c>
@@ -98,7 +104,8 @@ public static class DistributedApplicationTestingBuilder
     /// </exception>
     /// <exception cref="ArgumentException">Thrown when <paramref name="args"/> contains an empty value.</exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode.
+    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode,
+    /// or when <see cref="DistributedApplicationTestingBuilderOptions.Operation"/> conflicts with AppHost configuration.
     /// </exception>
     /// <remarks>
     /// The <paramref name="args"/> parameter is required so calls such as <c>CreateAsync(entryPoint, default)</c>
@@ -222,7 +229,8 @@ public static class DistributedApplicationTestingBuilder
     /// </exception>
     /// <exception cref="ArgumentException">Thrown when <paramref name="args"/> contains an empty value.</exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode.
+    /// Thrown when <see cref="DistributedApplicationTestingBuilderOptions.EnableDashboard"/> is enabled in publish mode,
+    /// or when <see cref="DistributedApplicationTestingBuilderOptions.Operation"/> conflicts with AppHost configuration.
     /// </exception>
     /// <remarks>
     /// The <paramref name="args"/> parameter is required so calls such as <c>Create(default)</c> continue to bind to
@@ -287,6 +295,69 @@ public static class DistributedApplicationTestingBuilder
         return testingOptions?.EnableDashboard == true;
     }
 
+    private static void ConfigureTestingOptions(
+        DistributedApplicationOptions applicationOptions,
+        HostApplicationBuilderSettings hostOptions,
+        DistributedApplicationTestingBuilderOptions? testingOptions,
+        IsolatedAppHostState? isolatedState,
+        out DashboardTestingState dashboardTestingState)
+    {
+        Action<ConfigurationManager>? configureOperation = null;
+        if (testingOptions?.Operation is { } operation)
+        {
+            AppendBuilderArguments(applicationOptions, hostOptions);
+
+            // Inspect the actual configuration after the AppHost's mapped arguments and providers
+            // have loaded, but before its execution context and resources can observe the mode.
+            configureOperation = configuration =>
+            {
+                var requestedOperation = operation switch
+                {
+                    DistributedApplicationOperation.Run => "run",
+                    DistributedApplicationOperation.Publish => "publish",
+                    _ => throw new ArgumentOutOfRangeException(nameof(testingOptions), operation, "The testing operation must be Run or Publish.")
+                };
+                const string operationKey = "AppHost:Operation";
+                var explicitOperation = configuration[operationKey];
+                var configuredOperation = explicitOperation ??
+                    (configuration["Publishing:Publisher"] is not null ? "publish" : null);
+                var configuredMode = string.Equals(configuredOperation, "inspect", StringComparison.OrdinalIgnoreCase)
+                    ? "publish"
+                    : configuredOperation;
+                if (configuredMode is not null &&
+                    !string.Equals(configuredMode, requestedOperation, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(string.Format(CultureInfo.CurrentCulture,
+                        Properties.Resources.TestingOperationConflictExceptionMessage, requestedOperation, configuredOperation));
+                }
+
+                if (explicitOperation is null)
+                {
+                    configuration.AddCommandLine([$"--{operationKey}={requestedOperation}"]);
+                }
+            };
+        }
+
+        if (isolatedState is not null || configureOperation is not null)
+        {
+            applicationOptions.TestingOverrides = new(isolatedState?.Path, configureOperation);
+        }
+
+        ConfigureDashboardTesting(applicationOptions, hostOptions, testingOptions, out dashboardTestingState);
+    }
+
+    private static void AppendBuilderArguments(
+        DistributedApplicationOptions applicationOptions,
+        HostApplicationBuilderSettings hostOptions,
+        params string[] additions)
+    {
+        // The factory seeds both properties with the same array; callbacks can replace either one.
+        hostOptions.Args = ReferenceEquals(hostOptions.Args, applicationOptions.Args)
+            ? [.. hostOptions.Args ?? [], .. additions]
+            : [.. hostOptions.Args ?? [], .. applicationOptions.Args ?? [], .. additions];
+        applicationOptions.Args = hostOptions.Args;
+    }
+
     private static void ConfigureDashboardTesting(
         DistributedApplicationOptions applicationOptions,
         HostApplicationBuilderSettings hostBuilderOptions,
@@ -324,21 +395,10 @@ public static class DistributedApplicationTestingBuilder
         // one when configuration does not supply it, but an ambient ASPIRE_DASHBOARD_RESOURCESERVICE_APIKEY would
         // otherwise be adopted, giving every test application on that agent the same resource-service credential.
         //
-        // DistributedApplicationFactory assigns the same array instance to both properties before the AppHost
-        // callback runs, and that callback is free to replace either one. Read whichever instance it left in place,
-        // and both when they diverged, so caller arguments are appended to rather than silently dropped.
-        string[] existingArgs = ReferenceEquals(hostBuilderOptions.Args, applicationOptions.Args)
-            ? [.. hostBuilderOptions.Args ?? []]
-            : [.. hostBuilderOptions.Args ?? [], .. applicationOptions.Args ?? []];
-
-        hostBuilderOptions.Args =
-        [
-            .. existingArgs,
+        AppendBuilderArguments(applicationOptions, hostBuilderOptions,
             $"{KnownConfigNames.DashboardUnsecuredAllowAnonymous}=false",
             $"{KnownConfigNames.DashboardFrontendBrowserToken}={browserToken}",
-            $"{KnownConfigNames.DashboardResourceServiceClientApiKey}={resourceServiceApiKey}"
-        ];
-        applicationOptions.Args = hostBuilderOptions.Args;
+            $"{KnownConfigNames.DashboardResourceServiceClientApiKey}={resourceServiceApiKey}");
 
         hostBuilderOptions.Configuration ??= new();
         AddDashboardTestingConfiguration(hostBuilderOptions.Configuration);
@@ -478,6 +538,10 @@ public static class DistributedApplicationTestingBuilder
         : DistributedApplicationFactory(entryPoint, args)
     {
         private readonly SemaphoreSlim _continueBuilding = new(0);
+        private readonly IsolatedAppHostState? _isolatedState = testingOptions?.IsolateAppHostState == true ? new() : null;
+        private int _disposeStarted;
+
+        internal override bool OwnsIsolatedHostState => _isolatedState is not null;
 
         // Resolved while the builder is being constructed, because dashboard services and dashboard authentication
         // are selected during construction and the post-construction half of the configuration has to agree with it.
@@ -494,7 +558,8 @@ public static class DistributedApplicationTestingBuilder
         {
             base.OnBuilderCreating(applicationOptions, hostOptions);
             configureBuilder(applicationOptions, hostOptions);
-            ConfigureDashboardTesting(applicationOptions, hostOptions, testingOptions, out _dashboardTestingState);
+            ObjectDisposedException.ThrowIf(_isolatedState is not null && Volatile.Read(ref _disposeStarted) != 0, this);
+            ConfigureTestingOptions(applicationOptions, hostOptions, testingOptions, _isolatedState, out _dashboardTestingState);
         }
 
         protected override void OnBuilding(DistributedApplicationBuilder applicationBuilder)
@@ -503,6 +568,9 @@ public static class DistributedApplicationTestingBuilder
 
             // Wait until the owner signals that building can continue by calling BuildAsync().
             _continueBuilding.Wait();
+
+            // Disposal wakes an abandoned builder too, but it may no longer use its private directory.
+            ObjectDisposedException.ThrowIf(_isolatedState is not null && Volatile.Read(ref _disposeStarted) != 0, this);
         }
 
         public async Task<DistributedApplication> BuildAsync(CancellationToken cancellationToken)
@@ -513,14 +581,20 @@ public static class DistributedApplicationTestingBuilder
 
         public override async ValueTask DisposeAsync()
         {
-            _continueBuilding.Release();
-            await base.DisposeAsync().ConfigureAwait(false);
-        }
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+            {
+                return;
+            }
 
-        public override void Dispose()
-        {
             _continueBuilding.Release();
-            base.Dispose();
+            if (_isolatedState is not null)
+            {
+                await DisposeIsolatedAsync(_isolatedState.Dispose).ConfigureAwait(false);
+            }
+            else
+            {
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         private sealed class Builder(SuspendingDistributedApplicationFactory factory, DistributedApplicationBuilder innerBuilder) : IDistributedApplicationTestingBuilder
@@ -620,21 +694,36 @@ public static class DistributedApplicationTestingBuilder
         }
     }
 
-    private sealed class TestingBuilder(
-        string[] args,
-        DistributedApplicationTestingBuilderOptions? testingOptions,
-        Action<DistributedApplicationOptions, HostApplicationBuilderSettings> configureBuilder,
-        Assembly? appHostAssembly = null)
-        : IDistributedApplicationTestingBuilder
+    private sealed class TestingBuilder : IDistributedApplicationTestingBuilder
     {
-        private readonly DistributedApplicationBuilder _innerBuilder = CreateInnerBuilder(args, testingOptions, configureBuilder, appHostAssembly);
+        private readonly DistributedApplicationBuilder _innerBuilder;
+        private readonly IsolatedAppHostState? _isolatedState;
         private DistributedApplication? _app;
+
+        public TestingBuilder(
+            string[] args,
+            DistributedApplicationTestingBuilderOptions? testingOptions,
+            Action<DistributedApplicationOptions, HostApplicationBuilderSettings> configureBuilder,
+            Assembly? appHostAssembly)
+        {
+            _isolatedState = testingOptions?.IsolateAppHostState == true ? new() : null;
+            try
+            {
+                _innerBuilder = CreateInnerBuilder(args, testingOptions, configureBuilder, appHostAssembly, _isolatedState);
+            }
+            catch
+            {
+                _isolatedState?.Dispose();
+                throw;
+            }
+        }
 
         private static DistributedApplicationBuilder CreateInnerBuilder(
             string[] args,
             DistributedApplicationTestingBuilderOptions? testingOptions,
             Action<DistributedApplicationOptions, HostApplicationBuilderSettings> configureBuilder,
-            Assembly? appHostAssembly = null)
+            Assembly? appHostAssembly,
+            IsolatedAppHostState? isolatedState)
         {
             var dashboardTestingState = default(DashboardTestingState);
             var builder = TestingBuilderFactory.CreateBuilder(args, onConstructing: (applicationOptions, hostBuilderOptions) =>
@@ -652,7 +741,7 @@ public static class DistributedApplicationTestingBuilder
                 DistributedApplicationFactory.ConfigureBuilder(args, applicationOptions, hostBuilderOptions, appAssembly, (options, settings) =>
                 {
                     configureBuilder(options, settings);
-                    ConfigureDashboardTesting(options, settings, testingOptions, out dashboardTestingState);
+                    ConfigureTestingOptions(options, settings, testingOptions, isolatedState, out dashboardTestingState);
                 });
             });
 
@@ -711,7 +800,8 @@ public static class DistributedApplicationTestingBuilder
         [MemberNotNull(nameof(_app))]
         public DistributedApplication Build()
         {
-            return _app = _innerBuilder.Build();
+            var app = _innerBuilder.Build();
+            return _app = _isolatedState is null ? app : new IsolatedDistributedApplication(app, _isolatedState);
         }
 
         public Task<DistributedApplication> BuildAsync(CancellationToken cancellationToken)
@@ -740,6 +830,10 @@ public static class DistributedApplicationTestingBuilder
             {
                 app.Dispose();
             }
+            else
+            {
+                _isolatedState?.Dispose();
+            }
         }
 
         public async ValueTask DisposeAsync()
@@ -759,6 +853,50 @@ public static class DistributedApplicationTestingBuilder
             if (_app is IAsyncDisposable asyncDisposable)
             {
                 await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                _isolatedState?.Dispose();
+            }
+        }
+    }
+
+    private sealed class IsolatedDistributedApplication(DistributedApplication app, IsolatedAppHostState state) : DistributedApplication(app)
+    {
+        public override Task StartAsync(CancellationToken cancellationToken) => app.StartAsync(cancellationToken);
+
+        public override Task StopAsync(CancellationToken cancellationToken) => app.StopAsync(cancellationToken);
+
+        public override Task RunAsync(CancellationToken cancellationToken) => app.RunAsync(cancellationToken);
+
+        public override void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+        public override async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await app.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                state.Dispose();
+            }
+        }
+    }
+
+    private sealed class IsolatedAppHostState : IDisposable
+    {
+        public string Path { get; } = new TemporaryStorage().CreateTempSubdirectory("aspire-testing-").FullName;
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // A locked or already removed directory must not mask an application failure.
             }
         }
     }

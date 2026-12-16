@@ -36,6 +36,7 @@
     <ProjectReference Include="../../src/Aspire.Hosting.Dotnet/Aspire.Hosting.Dotnet.csproj" IsAspireProjectResource="false" />
     <ProjectReference Include="..\..\src\Aspire.Hosting.Testing\Aspire.Hosting.Testing.csproj" IsAspireProjectResource="false" />
     <ProjectReference Include="..\TestingAppHost1\TestingAppHost1.AppHost\TestingAppHost1.AppHost.csproj" IsAspireProjectResource="false" />
+    <ProjectReference Include="..\TestingAppHost1\TestingAppHost1.SecretsAppHost\TestingAppHost1.SecretsAppHost.csproj" IsAspireProjectResource="false" />
 
     <!-- This ProjectReference is *only* to get this project built, but not referenced directly.
          It will be loaded dynamically by individual tests. -->

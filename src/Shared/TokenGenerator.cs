@@ -3,7 +3,11 @@
 
 using System.Security.Cryptography;
 
+#if ASPIRE_HOSTING_TESTING
+namespace Aspire.Hosting.Testing.Linked;
+#else
 namespace Aspire.Hosting;
+#endif
 
 internal static class TokenGenerator
 {

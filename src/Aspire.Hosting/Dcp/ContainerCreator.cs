@@ -56,7 +56,16 @@ internal sealed class ContainerCreator : IObjectCreator<Container, ContainerNetw
 
     internal IReadOnlyList<ContainerVolume> PrepareContainerVolumes()
     {
-        var volumeNames = _model.GetContainerResources()
+        var containers = _model.GetContainerResources().ToArray();
+        foreach (var container in containers)
+        {
+            if (container.TryGetLastAnnotation<EphemeralVolumeMountsAnnotation>(out var isolation))
+            {
+                isolation.Apply(_model.Resources);
+            }
+        }
+
+        var volumeNames = containers
             .SelectMany(resource => resource.Annotations.OfType<ContainerMountAnnotation>())
             .Where(mount => mount.Type == ContainerMountType.Volume && !string.IsNullOrEmpty(mount.Source))
             .Select(mount => mount.Source!)

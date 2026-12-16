@@ -9,10 +9,7 @@ namespace Aspire.Hosting.Testing;
 /// Options that control how an <see cref="IDistributedApplicationTestingBuilder"/> is created.
 /// </summary>
 /// <remarks>
-/// These options are applied while the underlying distributed application builder is being constructed, because the
-/// dashboard services themselves are selected during construction and cannot be added afterwards. The settings those
-/// services read - port allocation, interactivity, and the generated browser token - remain
-/// adjustable through the returned builder until the application is built.
+/// These options take effect during construction of the underlying distributed application builder.
 /// </remarks>
 /// <example>
 /// The following example creates a testing builder that runs the dashboard:
@@ -60,4 +57,34 @@ public sealed class DistributedApplicationTestingBuilderOptions
     /// </para>
     /// </remarks>
     public bool EnableDashboard { get; set; }
+
+    /// <summary>
+    /// Gets or sets the operation used when constructing the AppHost. When <see langword="null"/>
+    /// (the default), the AppHost determines the operation from its arguments and configuration.
+    /// </summary>
+    /// <remarks>
+    /// A conflicting operation in the AppHost's arguments or configuration causes an
+    /// <see cref="InvalidOperationException"/>. Selecting <see cref="DistributedApplicationOperation.Publish"/>
+    /// does not select a pipeline step or output path. Pass those independently in the builder arguments,
+    /// for example <c>["--Pipeline:Step=publish-manifest", "--Pipeline:OutputPath=./output"]</c>.
+    /// </remarks>
+    public DistributedApplicationOperation? Operation { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the Aspire store, user secrets and generated parameter values, deployment
+    /// state, and local AppHost state (including persistent port allocations) are isolated in a
+    /// private directory for each testing builder.
+    /// The default is <see langword="false"/>.
+    /// </summary>
+    /// <remarks>
+    /// Developer user secret values are excluded from the resulting AppHost configuration, and the
+    /// AppHost does not write to developer secrets stores. In Development, the .NET host may still
+    /// read assembly user secrets during construction before their configuration source is removed;
+    /// a malformed file can therefore still prevent construction. The private directory is removed
+    /// on a best-effort basis when the builder or built application is disposed.
+    /// This does not isolate persistent containers, named container volumes, or developer certificate
+    /// trust. Use <see cref="ContainerResourceTestingExtensions.WithEphemeralVolumes{T}"/> to opt into
+    /// anonymous volumes for a container.
+    /// </remarks>
+    public bool IsolateAppHostState { get; set; }
 }

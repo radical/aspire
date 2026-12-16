@@ -96,6 +96,8 @@ public sealed class DistributedApplicationOptions
 
     internal IEnumerable<KeyValuePair<string, string?>>? DefaultConfiguration { get; set; }
 
+    internal TestingHostOverrides? TestingOverrides { get; set; }
+
     /// <summary>
     /// The directory containing the AppHost project file. If not set, defaults to the directory resolved from assembly metadata.
     /// </summary>

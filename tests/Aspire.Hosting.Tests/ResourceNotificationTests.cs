@@ -5,10 +5,12 @@ using System.Collections.Immutable;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Aspire.Dashboard.Model;
+using Aspire.Hosting.Backchannel;
 using Aspire.Hosting.Dcp.Model;
 using Aspire.Hosting.Utils;
 using Aspire.Hosting.Tests.Utils;
 using Microsoft.AspNetCore.InternalTesting;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1080,6 +1082,168 @@ public class ResourceNotificationTests
         Assert.Contains("Resource 'resource' failed to wait for dependencies before the operation was cancelled.", ex.Message);
         Assert.Contains("- Waiting For:", ex.Message);
         Assert.Contains("  - dependency: State = Starting", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task ResourceWaitCancellationIncludesOnlyConfiguredCapturedLogTail(int lineCount)
+    {
+        using var builder = TestDistributedApplicationBuilder.Create();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises the opt-in wait cancellation diagnostics.
+        builder.Services.Configure<ResourceNotificationServiceOptions>(options => options.WaitCancellationLogLineCount = lineCount);
+#pragma warning restore ASPIRERESOURCEWAIT001
+        using var app = builder.Build();
+        var notifications = app.Services.GetRequiredService<ResourceNotificationService>();
+        var logger = app.Services.GetRequiredService<ResourceLoggerService>().GetLogger("resource");
+        app.Services.GetRequiredService<SecretRedactionHistory>().AddValues(["test-secret"]);
+        logger.LogInformation("older log");
+        logger.LogInformation("log with test-secret embedded");
+        logger.LogInformation("{LongLine}", new string('x', 600));
+
+        using var cts = new CancellationTokenSource();
+        var wait = notifications.WaitForResourceAsync("resource", KnownResourceStates.Running, cts.Token);
+        await cts.CancelAsync();
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => wait).DefaultTimeout();
+        var inner = Assert.IsAssignableFrom<OperationCanceledException>(exception.InnerException);
+        Assert.Equal(inner.CancellationToken, exception.CancellationToken);
+        Assert.True(exception.CancellationToken.IsCancellationRequested);
+
+        if (lineCount == 0)
+        {
+            Assert.DoesNotContain("Recent Logs", exception.Message);
+        }
+        else
+        {
+            Assert.Contains("- Recent Logs (last 2 lines): resource", exception.Message);
+            Assert.DoesNotContain("older log", exception.Message);
+            Assert.DoesNotContain("test-secret", exception.Message);
+            Assert.EndsWith($"  [REDACTED]{Environment.NewLine}  {new string('x', 509)}...", exception.Message);
+        }
+    }
+
+    [Fact]
+    public async Task DependencyWaitCancellationIncludesCapturedDependencyLogsWithinOutputBudget()
+    {
+        using var builder = TestDistributedApplicationBuilder.Create();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises the opt-in wait cancellation diagnostics.
+        builder.Services.Configure<ResourceNotificationServiceOptions>(options => options.WaitCancellationLogLineCount = 100);
+#pragma warning restore ASPIRERESOURCEWAIT001
+        using var app = builder.Build();
+        var notifications = app.Services.GetRequiredService<ResourceNotificationService>();
+        var loggers = app.Services.GetRequiredService<ResourceLoggerService>();
+        var target = new CustomResource("target");
+        var dependencies = Enumerable.Range(1, 6).Select(i => new CustomResource($"dependency-{i}")).ToArray();
+        foreach (var dependency in dependencies)
+        {
+            target.Annotations.Add(new WaitAnnotation(dependency, WaitType.WaitUntilStarted));
+            await notifications.PublishUpdateAsync(dependency, snapshot => snapshot with { State = KnownResourceStates.Starting }).DefaultTimeout();
+        }
+
+        using var subscription = loggers.Subscribe(dependencies[0].Name, _ => { });
+        // Only a subscriber retains these entries; they are not replayable AppHost logs.
+        var longLine = new string('\u20ac', 500);
+        loggers.AddLogEntries(dependencies[0].Name,
+            Enumerable.Range(0, 100).Select(i => Aspire.Shared.ConsoleLogs.LogEntry.Create(DateTime.UtcNow, $"{i} {longLine}", false)).ToArray(),
+            inMemorySource: false, skipExisting: false);
+
+        using var cts = new CancellationTokenSource();
+        var wait = notifications.WaitForDependenciesAsync(target, cts.Token);
+        await notifications.WaitForResourceAsync(target.Name,
+            re => GetWaitingForDependencies(re).Length == dependencies.Length,
+            TestContext.Current.CancellationToken).DefaultTimeout();
+        await cts.CancelAsync();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => wait).DefaultTimeout();
+        var inner = Assert.IsAssignableFrom<OperationCanceledException>(exception.InnerException);
+        Assert.Equal(inner.CancellationToken, exception.CancellationToken);
+        var message = exception.Message;
+        var tailStart = message.IndexOf("- Recent Logs", StringComparison.Ordinal);
+        Assert.True(tailStart >= 0);
+        var tail = message[tailStart..];
+        Assert.Contains("No logs were captured. Container and process logs are not retained without a subscriber.", tail);
+        Assert.Contains($"99 {longLine}", tail);
+        Assert.Contains("(older lines omitted: byte limit reached)", tail);
+        Assert.Contains("Recent logs omitted for 1 additional dependencies.", tail);
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(tail), 1, 32 * 1024);
+        Assert.Equal(6, tail.Split("- Recent Logs", StringSplitOptions.None).Length - 1);
+    }
+
+    [Fact]
+    public async Task WaitCancellationRedactsSecretsFirstRecordedDuringLogCapture()
+    {
+        using var builder = TestDistributedApplicationBuilder.Create();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises opt-in wait diagnostics.
+        builder.Services.Configure<ResourceNotificationServiceOptions>(options => options.WaitCancellationLogLineCount = 1);
+#pragma warning restore ASPIRERESOURCEWAIT001
+        using var app = builder.Build();
+        var notifications = app.Services.GetRequiredService<ResourceNotificationService>();
+        var loggers = app.Services.GetRequiredService<ResourceLoggerService>();
+        var history = app.Services.GetRequiredService<SecretRedactionHistory>();
+        loggers.BeforeRecentLogSnapshot = resourceName =>
+        {
+            history.AddValues(["late-secret-value"]);
+            loggers.GetLogger(resourceName).LogInformation("logged late-secret-value");
+        };
+
+        using var cts = new CancellationTokenSource();
+        var wait = notifications.WaitForResourceAsync("resource", KnownResourceStates.Running, cts.Token);
+        await cts.CancelAsync();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => wait).DefaultTimeout();
+        Assert.EndsWith("  [REDACTED]", exception.Message);
+    }
+
+    [Fact]
+    public async Task WaitCancellationRedactsSplitMultilineSecretsButPreservesShortFragments()
+    {
+        using var builder = TestDistributedApplicationBuilder.Create();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises opt-in wait diagnostics.
+        builder.Services.Configure<ResourceNotificationServiceOptions>(options => options.WaitCancellationLogLineCount = 3);
+#pragma warning restore ASPIRERESOURCEWAIT001
+        using var app = builder.Build();
+        var notifications = app.Services.GetRequiredService<ResourceNotificationService>();
+        var logger = app.Services.GetRequiredService<ResourceLoggerService>().GetLogger("resource");
+        app.Services.GetRequiredService<SecretRedactionHistory>().AddValues(["first-secret-fragment\r\nok\nsecond-secret-fragment"]);
+        logger.LogInformation("first-secret-fragment");
+        logger.LogInformation("ok status");
+        logger.LogInformation("prefix second-secret-fragment suffix");
+
+        using var cts = new CancellationTokenSource();
+        var wait = notifications.WaitForResourceAsync("resource", KnownResourceStates.Running, cts.Token);
+        await cts.CancelAsync();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => wait).DefaultTimeout();
+        Assert.EndsWith($"  [REDACTED]{Environment.NewLine}  ok status{Environment.NewLine}  [REDACTED]", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(101)]
+    public void ResourceWaitCancellationLogLineCountRejectsOutOfRangeValues(int value)
+    {
+        var options = new ResourceNotificationServiceOptions();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises the opt-in wait cancellation diagnostics.
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.WaitCancellationLogLineCount = value);
+#pragma warning restore ASPIRERESOURCEWAIT001
+    }
+
+    [Fact]
+    public async Task AppDisposalCancelsAResourceWaitWithCapturedLogs()
+    {
+        using var builder = TestDistributedApplicationBuilder.Create();
+#pragma warning disable ASPIRERESOURCEWAIT001 // Exercises the opt-in wait cancellation diagnostics.
+        builder.Services.Configure<ResourceNotificationServiceOptions>(options => options.WaitCancellationLogLineCount = 1);
+#pragma warning restore ASPIRERESOURCEWAIT001
+        await using var app = builder.Build();
+        var notifications = app.Services.GetRequiredService<ResourceNotificationService>();
+        app.Services.GetRequiredService<ResourceLoggerService>().GetLogger("resource").LogInformation("Pending output");
+        var wait = notifications.WaitForResourceAsync("resource", KnownResourceStates.Running);
+
+        await app.DisposeAsync();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => wait).DefaultTimeout();
+        Assert.EndsWith("  Pending output", exception.Message);
     }
 
     [Fact]

@@ -4,7 +4,11 @@
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
+#if ASPIRE_HOSTING_TESTING
+namespace Aspire.Hosting.Testing.Linked;
+#else
 namespace Aspire.Hosting;
+#endif
 
 internal static class LaunchSettingsReader
 {

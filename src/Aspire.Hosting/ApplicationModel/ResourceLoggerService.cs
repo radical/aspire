@@ -388,6 +388,21 @@ public class ResourceLoggerService : IDisposable
         return _loggers.TryGetValue(resourceName, out var logger) && logger.HasActiveSubscribers;
     }
 
+    // Lets tests place a new captured secret at the snapshot boundary without relying on scheduling.
+    internal Action<string>? BeforeRecentLogSnapshot { get; set; }
+
+    internal IReadOnlyList<LogEntry> GetRecentLogEntries(string resourceName, int count, out bool hasSubscribers)
+    {
+        BeforeRecentLogSnapshot?.Invoke(resourceName);
+        if (_loggers.TryGetValue(resourceName, out var logger))
+        {
+            return logger.GetRecentLogEntries(count, out hasSubscribers);
+        }
+
+        hasSubscribers = false;
+        return [];
+    }
+
     internal void AddLogEntries(string resourceName, IReadOnlyList<LogEntry> logEntries, bool inMemorySource, bool skipExisting)
     {
         ArgumentNullException.ThrowIfNull(resourceName);
@@ -738,6 +753,17 @@ public class ResourceLoggerService : IDisposable
             lock (_lock)
             {
                 return [.. _backlog.GetEntries()];
+            }
+        }
+
+        internal IReadOnlyList<LogEntry> GetRecentLogEntries(int count, out bool hasSubscribers)
+        {
+            lock (_lock)
+            {
+                hasSubscribers = HasSubscribers;
+                // Without a subscriber, DCP logs are not retained here; AppHost logs still are.
+                var entries = hasSubscribers ? _backlog.GetEntries() : _inMemoryEntries;
+                return [.. entries.TakeLast(count)];
             }
         }
 

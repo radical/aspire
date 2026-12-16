@@ -25,6 +25,7 @@ using Aspire.Hosting.Dcp.Model;
 using Aspire.Hosting.DevTunnels;
 using Aspire.Hosting.Diagnostics;
 using Aspire.Hosting.Publishing;
+using Aspire.Hosting.Testing;
 using Aspire.Hosting.Tests.Utils;
 using Aspire.Hosting.Utils;
 using k8s.Models;
@@ -526,6 +527,76 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         Assert.Single(kubernetesService.CreatedResources.OfType<Container>());
         Assert.NotEqual(0, dcpDependencyCheckService.GetDcpInfoCallCount);
         Assert.Equal(0, dcpDependencyCheckService.GetDcpVersionCallCount);
+    }
+
+    [Fact]
+    public async Task EphemeralVolumeCreatesAnAnonymousMountWithoutProvisioningANamedVolume()
+    {
+        var builder = DistributedApplication.CreateBuilder();
+        var container = builder.AddContainer("container", "image").WithVolume("database", "/db");
+#pragma warning disable ASPIRETESTING002 // Verifies the experimental testing API with the DCP model.
+        container.WithEphemeralVolumes();
+#pragma warning restore ASPIRETESTING002
+        using var app = builder.Build();
+        var kubernetesService = new TestKubernetesService();
+        await using var executor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), kubernetesService: kubernetesService);
+
+        await executor.RunApplicationAsync().DefaultTimeout();
+
+        var created = Assert.Single(GetCreatedContainersForResource(kubernetesService, container.Resource.Name));
+        var mount = Assert.Single(created.Spec.VolumeMounts!);
+        Assert.Equal("/db", mount.Target);
+        Assert.Equal(VolumeMountType.Volume, mount.Type);
+        Assert.Null(mount.Source);
+        Assert.False(mount.IsReadOnly);
+        Assert.Empty(kubernetesService.CreatedResources.OfType<ContainerVolume>());
+    }
+
+    [Fact]
+    public async Task EphemeralVolumesRejectPersistentLifetimeSetAfterOptIn()
+    {
+        var builder = DistributedApplication.CreateBuilder();
+        var container = builder.AddContainer("container", "image").WithVolume("database", "/db");
+#pragma warning disable ASPIRETESTING002 // Verifies opt-in volume isolation with the DCP model.
+        container.WithEphemeralVolumes().WithLifetime(ContainerLifetime.Persistent);
+#pragma warning restore ASPIRETESTING002
+        using var app = builder.Build();
+        var kubernetesService = new TestKubernetesService();
+        await using var executor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(),
+            configuration: builder.Configuration, kubernetesService: kubernetesService);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => executor.RunApplicationAsync()).DefaultTimeout();
+        Assert.Contains("WithLifetime(ContainerLifetime.Session)", exception.Message);
+        Assert.Empty(kubernetesService.CreatedResources.OfType<Container>());
+    }
+
+    [Fact]
+    public async Task EphemeralVolumesConvertMountsAddedAfterOptInAndDetectLateSharing()
+    {
+        var builder = DistributedApplication.CreateBuilder();
+        var container = builder.AddContainer("container", "image").WithVolume("database", "/db");
+#pragma warning disable ASPIRETESTING002 // Verifies opt-in volume isolation with the DCP model.
+        container.WithEphemeralVolumes().WithVolume("later", "/late");
+#pragma warning restore ASPIRETESTING002
+        var sharingContainer = builder.AddContainer("sharing", "image").WithVolume("database", "/shared");
+        using var app = builder.Build();
+        var model = app.Services.GetRequiredService<DistributedApplicationModel>();
+        await using (var invalidExecutor = CreateAppExecutor(model))
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => invalidExecutor.RunApplicationAsync()).DefaultTimeout();
+            Assert.Contains("also mounted by resource 'sharing'", exception.Message);
+        }
+        builder.Resources.Remove(sharingContainer.Resource);
+
+        var kubernetesService = new TestKubernetesService();
+        await using var executor = CreateAppExecutor(model, kubernetesService: kubernetesService);
+        await executor.RunApplicationAsync().DefaultTimeout();
+
+        var created = Assert.Single(GetCreatedContainersForResource(kubernetesService, container.Resource.Name));
+        Assert.Collection(created.Spec.VolumeMounts!,
+            mount => { Assert.Equal("/db", mount.Target); Assert.Null(mount.Source); },
+            mount => { Assert.Equal("/late", mount.Target); Assert.Null(mount.Source); });
+        Assert.Empty(kubernetesService.CreatedResources.OfType<ContainerVolume>());
     }
 
     [Fact]

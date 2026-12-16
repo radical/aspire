@@ -37,6 +37,21 @@
         <target state="translated">L'endpoint '{0}' per la risorsa '{1}' non è stato trovato.</target>
         <note />
       </trans-unit>
+      <trans-unit id="EphemeralVolumesPersistentContainerExceptionMessage">
+        <source>Container '{0}' is persistent. Call WithLifetime(ContainerLifetime.Session) before using WithEphemeralVolumes.</source>
+        <target state="new">Container '{0}' is persistent. Call WithLifetime(ContainerLifetime.Session) before using WithEphemeralVolumes.</target>
+        <note />
+      </trans-unit>
+      <trans-unit id="EphemeralVolumesReadOnlyExceptionMessage">
+        <source>Volume '{0}' on container '{1}' is read-only. Anonymous volumes must be writable. Remove the read-only mount before using WithEphemeralVolumes.</source>
+        <target state="new">Volume '{0}' on container '{1}' is read-only. Anonymous volumes must be writable. Remove the read-only mount before using WithEphemeralVolumes.</target>
+        <note />
+      </trans-unit>
+      <trans-unit id="EphemeralVolumesSharedExceptionMessage">
+        <source>Volume '{0}' on container '{1}' is also mounted by resource '{2}'. Use separate volumes before calling WithEphemeralVolumes.</source>
+        <target state="new">Volume '{0}' on container '{1}' is also mounted by resource '{2}'. Use separate volumes before calling WithEphemeralVolumes.</target>
+        <note />
+      </trans-unit>
       <trans-unit id="ResourceDoesNotExposeConnectionStringExceptionMessage">
         <source>Resource '{0}' does not expose a connection string.</source>
         <target state="translated">La risorsa '{0}' non espone una stringa di connessione.</target>
@@ -50,6 +65,11 @@
       <trans-unit id="ResourceNotFoundExceptionMessage">
         <source>Resource '{0}' not found.</source>
         <target state="translated">Risorsa '{0}' non trovata.</target>
+        <note />
+      </trans-unit>
+      <trans-unit id="TestingOperationConflictExceptionMessage">
+        <source>The testing builder requested operation '{0}', but the AppHost configuration specifies '{1}'. Remove the conflicting operation or publisher setting, or set DistributedApplicationTestingBuilderOptions.Operation to match.</source>
+        <target state="new">The testing builder requested operation '{0}', but the AppHost configuration specifies '{1}'. Remove the conflicting operation or publisher setting, or set DistributedApplicationTestingBuilderOptions.Operation to match.</target>
         <note />
       </trans-unit>
     </body>

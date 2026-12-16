@@ -9,6 +9,7 @@
     <PackageTags>aspire testing</PackageTags>
     <Description>Testing support for the Aspire application model.</Description>
     <IsAspireHost>false</IsAspireHost>
+    <DefineConstants>$(DefineConstants);ASPIRE_HOSTING_TESTING</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
