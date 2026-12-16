@@ -4,17 +4,19 @@ permissions:
   contents: read
 
 # Copilot canvas extensions under .github/extensions/ are multi-file JS module graphs
-# plus a JSON manifest that no other repo check parses, so a syntax, import-syntax, or
-# manifest break could otherwise merge unnoticed. Only run when those files change.
+# plus a JSON manifest that no other repo check parses. The Team App also runs Python
+# locally to generate CI reports.
 on:
   pull_request:
     paths:
       - '.github/extensions/**'
+      - '.github/workflows/validate-copilot-extensions.yml'
   push:
     branches:
       - main
     paths:
       - '.github/extensions/**'
+      - '.github/workflows/validate-copilot-extensions.yml'
 
 jobs:
   validate:
@@ -31,3 +33,6 @@ jobs:
         node-version: 20.x
     - name: Validate extension modules and manifests
       run: node .github/extensions/validate-extensions.mjs
+    - name: Test the local CI health report runtime
+      working-directory: .github/extensions/aspire-team-app/ci-health
+      run: python3 -m unittest discover -s tests

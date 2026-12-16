@@ -289,10 +289,12 @@ Each repository has a collection level in `constants.mjs` (`ciHealthRepositories
 ### Generating a report
 
 The canvas reads the newest report whose checks passed. **Generate new report**
-and toolbar **Refresh** use the local collector described in
-[CI health data branch](#ci-health-data-branch). The canvas displays the shared
-snapshot cutoff when the report used one. Full reports are for GitHub.com
-repositories; other watched repositories show only their latest source status.
+and toolbar **Refresh** run the bundled Python `ci-health/run.py` locally. It uses
+the [shared GitHub snapshot](#ci-health-data-branch) when compatible and collects
+additional observations through the local `gh` and `az` credentials. It does not
+publish snapshots. The canvas displays the shared snapshot cutoff when the
+report used one. Repositories without full collection configured show only
+their latest source status.
 
 Generated reports are stored under
 `~/.local/share/github-workflows/aspire-team-ci-health-runs/<owner>/<name>/`.
@@ -301,6 +303,10 @@ Concurrent requests for the same repository share one collection.
 Override locations with `ASPIRE_TEAM_CI_REPORT_AUDITS` (runs directory),
 `ASPIRE_TEAM_CI_REPORT_SCRIPT` (path to `run.py`) and `ASPIRE_TEAM_CI_REPORT_PYTHON`
 (default `python3`).
+
+Run the local runtime tests with `python3 -m unittest discover -s tests` from
+`.github/extensions/aspire-team-app/ci-health`. The Copilot extension validation
+workflow runs the same suite.
 
 ## How it works
 

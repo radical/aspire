@@ -147,11 +147,11 @@ test("startGeneration shares one run between concurrent requests and reports col
 
   assert.equal(first, second);
   assert.notEqual(first, other);
-  assert.deepEqual(calls.map(([, args]) => args), [
-    [script, "--out", join(root, "gen-audits", "microsoft", "aspire", "20261214T170000Z-team-canvas"),
-      "--config", join(root, "collector", "config.json")],
+  assert.deepEqual(calls.map(([, args]) => args).sort(([,, left], [,, right]) => left.localeCompare(right)), [
     [script, "--out", join(root, "gen-audits", "dotnet", "aspire-samples", "20261214T170000Z-team-canvas"),
       "--config", join(root, "collector", "repos", "dotnet-aspire-samples.json")],
+    [script, "--out", join(root, "gen-audits", "microsoft", "aspire", "20261214T170000Z-team-canvas"),
+      "--config", join(root, "collector", "config.json")],
   ]);
   assert.equal(result.ok, false);
   assert.match(result.message, /report gates failed: date_coverage/);
