@@ -14,9 +14,51 @@ import zipfile
 
 import ci_health as health
 import published_seed as seed
+import rolling_pages as pages
 import run
 import sources
-from shared_json_store import SharedJsonStore, StoreConflict, _digest
+from shared_json_store import SharedJsonStore, StoreConflict, _digest, _encoded
+
+
+def _wire(seed_content):
+    return _encoded({**seed_content, "sha256": _digest(seed_content)}) + b"\n"
+
+
+def _encode(config, cutoff, state):
+    """Build small GitHub-only cases; the mixed gzip is produced independently."""
+    identity = seed.identity(config)
+    source_id = "github:" + identity["repository"]
+    pr = identity["source"]["pr_ci"]
+    pr_id = pr["id"]
+    pr["source_id"] = source_id
+    lanes = [{**lane, "source_id": source_id} for lane in state["identity"]["lanes"] if lane["provider"] == sources.GITHUB]
+    ids = {lane["id"] for lane in lanes}
+    records = []
+    pr_records = []
+    attempts = {}
+    for row in (*state["records"], *state["pr_ci_records"]):
+        if row["lane_id"] not in ids | {pr_id}:
+            continue
+        id_ = f"{source_id}:{row['id']}"
+        wire_row = {**row, "source": sources.GITHUB, "source_id": source_id, "identity": id_,
+                    "url": f"https://github.com/{identity['repository']}/actions/runs/{row['id']}",
+                    "raw_reason": row["event"], "raw_result": row["final_conclusion"],
+                    "rerun_actor": None}
+        (pr_records if row["lane_id"] == pr_id else records).append(wire_row)
+        key = health._rolling_test_evidence_cache_key(row)
+        if key in state["evidence"]["attempts"]:
+            item = state["evidence"]["attempts"][key]
+            attempts[f"{id_}:{row['initial_attempt']}"] = {
+                **{field: value for field, value in item.items() if field != "artifact_name"}, "identity": id_}
+    coverage = {lane_id: {"last_full_reconciliation": state["last_full_reconciliation"],
+                          "date_observed_at": {day: state["date_observed_at"].get(day) or cutoff for day in
+                                               state["pr_ci_complete_dates" if lane_id == pr_id else "complete_dates"]}}
+                for lane_id in ids | {pr_id}}
+    return _wire({"schema_version": 3, "identity": identity, "collected_at": cutoff,
+                  "state": {"schema_version": 6, "identity": {**identity["source"], "lanes": lanes},
+                            "coverage": coverage, "release_discovery": {}, "records": records,
+                            "pr_ci_records": pr_records, "evidence": {
+                                **health._rolling_test_evidence_cache(attempts), "schema_version": 3}}})
 
 
 class PublishedSeedTests(unittest.TestCase):
@@ -73,7 +115,7 @@ class PublishedSeedTests(unittest.TestCase):
         }
 
     def test_seed_rejects_tampering_incompatible_configuration_and_internal_urls(self):
-        raw = seed.encode(self.config, self.OLDER, self.state)
+        raw = _encode(self.config, self.OLDER, self.state)
         content = json.loads(raw)
         content["collected_at"] = self.NOW
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
@@ -89,11 +131,89 @@ class PublishedSeedTests(unittest.TestCase):
     def test_seed_accepts_evidence_that_hit_the_archive_entry_size_limit(self):
         attempt = self.state["evidence"]["attempts"]["github:1:1"]
         attempt.update(kind="other", reason="archive_entry_size_limit", failed_test_cases=0)
-        raw = seed.encode(self.config, self.OLDER, self.state)
+        raw = _encode(self.config, self.OLDER, self.state)
 
         _, decoded = seed.decode(raw, self.config, self.now)
 
         self.assertEqual(decoded["evidence"]["attempts"]["github:1:1"]["reason"], "archive_entry_size_limit")
+
+    def test_decodes_mixed_producer_fixture_without_losing_ids_or_retry_provenance(self):
+        fixture = Path(__file__).parent / "testdata" / "ci-health-mixed-seed-v3.json.gz"
+        cutoff, state = seed.read_bytes(fixture.read_bytes(), self.config, self.now)
+
+        self.assertEqual(cutoff, health._parse(self.OLDER))
+        runs = {row["identity"]: row for row in state["records"]}
+        self.assertEqual(runs["github:9007199254740993"]["source_id"], "github:microsoft/aspire")
+        self.assertEqual(state["pr_ci_records"][0]["branch"], "dnceng/café-😀")
+        azure = "azure:example-org/example-project/42:"
+        self.assertEqual([(runs[azure + str(id_)]["final_status"], runs[azure + str(id_)]["final_conclusion"],
+                           runs[azure + str(id_)]["raw_result"], runs[azure + str(id_)]["counted"])
+                          for id_ in (123, 124, 125)],
+                         [("completed", "success", "partiallySucceeded", True),
+                          ("queued", None, "none", False),
+                          ("completed", "cancelled", "canceled", False)])
+        attempts = state["evidence"]["attempts"]
+        self.assertEqual([(item["kind"], item["attempt"]) for item in attempts[azure + "123:1"]["retry_scopes"]],
+                         [("stage", 2), ("job", 3)])
+        self.assertEqual(state["seed_lane_coverage"]["azure-ci-main"]["dates"], ["2026-12-14"])
+
+    def test_mixed_seed_keeps_same_build_id_in_two_azure_sources_and_renders_lane_coverage(self):
+        fixture = Path(__file__).parent / "testdata" / "ci-health-mixed-seed-v3.json.gz"
+        config = copy.deepcopy(self.config)
+        local_lane = next(lane for lane in config["lanes"] if lane["id"] == self.azure)
+        config["lanes"].append({**local_lane, "id": "azure-ci-main", "label": "Synthetic Azure CI",
+                                "organization": "example-org", "project": "example-project",
+                                "definition_id": 42, "definition_name": "A local display name",
+                                "eligible_reasons": ["individualCI"], "diagnostics": True})
+        local = copy.deepcopy(self.state)
+        local["identity"] = health._rolling_source_state_identity(config)
+        local["date_observed_at"] = dict.fromkeys(self.dates, "2026-12-14T13:00:00Z")
+        # The local synthetic lane observed only today; its older copy of
+        # build 123 must be replaced without affecting the other Azure lane.
+        local["lane_coverage"] = {"azure-ci-main": {
+            "dates": ["2026-12-14"], "last_full": None,
+            "date_observed_at": {"2026-12-14": "2026-12-14T13:00:00Z"}}}
+        local_row = {
+            **local["records"][1], "id": 123, "identity": "azure-devops:123",
+            "created_at": "2026-12-14T09:00:00Z", "provider_result": "succeeded",
+            "initial_conclusion": "success", "final_conclusion": "success",
+        }
+        local["records"] = [local_row, {**local_row, "identity": "azure-devops:example-org:example-project:123",
+                                       "lane_id": "azure-ci-main"}]
+        with patch.dict(os.environ, {"ASPIRE_CI_SEED_FILE": str(fixture)}):
+            merged, provenance, warning = run._published_state({"now": self.OLDER, "state": local}, config, self.now)
+        self.assertIsNone(warning)
+        self.assertEqual(provenance["kind"], "published_seed")
+        self.assertCountEqual([row["identity"] for row in merged["records"] if row["id"] == 123],
+                              ["azure:example-org/example-project/42:123", "azure:dnceng/internal/1602:123"])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rolling-source-state.json"
+            health.write_rolling_source_state(path, merged)
+            merged = health.load_rolling_source_state(path)
+        self.assertIn("azure:example-org/example-project/42:123:1", merged["evidence"]["attempts"])
+        report = pages.build_report({"config": config, "now": self.NOW}, merged, rendered_at=self.NOW)
+        lanes = {lane["id"]: lane for lane in report["delivery"]["azure-devops"]}
+        synthetic = lanes["azure-ci-main"]
+        self.assertEqual([entry["outcome"]["evaluated"] if entry["outcome"] is not None else None
+                          for entry in synthetic["daily"][-2:]], [None, 1])
+        self.assertIsNone(synthetic["current"])
+        self.assertEqual(synthetic["latest"]["observed"], "partiallySucceeded")
+        self.assertEqual(synthetic["latest"]["collection_cutoff"], self.OLDER)
+        self.assertEqual(lanes[self.azure]["current"]["evaluated"], 1)
+        self.assertIn("https://dev.azure.com/example-org/example-project/_build/results?buildId=123",
+                      pages.render_lane_html(report, "azure-ci-main"))
+
+    def test_rejects_retired_envelope_and_state_even_with_valid_checksums(self):
+        for field in ("envelope", "state"):
+            with self.subTest(field=field):
+                content = json.loads(_encode(self.config, self.OLDER, self.state))
+                content.pop("sha256")
+                if field == "envelope":
+                    content["schema_version"] = 2
+                else:
+                    content["state"]["schema_version"] = 5
+                with self.assertRaisesRegex(ValueError, "unsupported published seed"):
+                    seed.read_bytes(gzip.compress(_wire(content)), self.config, self.now)
 
     def test_carried_failure_keeps_matching_evidence_without_listing_artifacts(self):
         record = health.carry_rolling_unverified(self.state["records"][0], self.dates[-2], self.NOW)
@@ -172,9 +292,11 @@ class PublishedSeedTests(unittest.TestCase):
         new_state = copy.deepcopy(self.state)
         new_state["records"][0]["final_conclusion"] = "success"
         new_state["pr_ci_records"][0]["final_conclusion"] = "failure"
-        published = seed.decode(seed.encode(self.config, self.NOW, new_state), self.config, self.now)
+        new_state["date_observed_at"] = dict.fromkeys(self.dates, self.NOW)
+        published = seed.decode(_encode(self.config, self.NOW, new_state), self.config, self.now)
         merged = seed.merge(local, published, self.config, self.now)
-        self.assertEqual(merged["records"], [published[1]["records"][0], self.state["records"][1]])
+        self.assertCountEqual(merged["records"], [published[1]["records"][0],
+                              health._scope_cached_azure_rows(self.state)["records"][1]])
         self.assertEqual(merged["pr_ci_records"], published[1]["pr_ci_records"])
         refresh = health.select_rolling_refresh(self.config, self.NOW, merged)
         self.assertEqual(refresh["mode"], "incremental")
@@ -182,7 +304,7 @@ class PublishedSeedTests(unittest.TestCase):
         self.assertEqual(refresh["pr_dates"], self.dates[-3:])
 
     def test_old_seed_only_fills_an_uncached_compatible_lane(self):
-        old = seed.decode(seed.encode(self.config, self.OLDER, self.state), self.config, self.now)
+        old = seed.decode(_encode(self.config, self.OLDER, self.state), self.config, self.now)
         local = {"now": self.NOW, "state": copy.deepcopy(self.state)}
         self.assertIsNone(seed.merge(local, old, self.config, self.now))
         local["state"]["identity"]["lanes"] = [
@@ -190,7 +312,8 @@ class PublishedSeedTests(unittest.TestCase):
         local["state"]["records"].pop(0)
         local["state"]["complete_dates"].remove(self.dates[10])
         merged = seed.merge(local, old, self.config, self.now)
-        self.assertEqual(merged["records"], [old[1]["records"][0], self.state["records"][1]])
+        self.assertCountEqual(merged["records"], [old[1]["records"][0],
+                              health._scope_cached_azure_rows(self.state)["records"][1]])
         refresh = health.select_rolling_refresh(self.config, self.NOW, merged)
         self.assertEqual(refresh["lane_dates"][self.github], self.dates[-3:])
         self.assertEqual(refresh["lane_dates"][self.azure], [self.dates[10], *self.dates[-3:]])
@@ -198,7 +321,8 @@ class PublishedSeedTests(unittest.TestCase):
     def test_overdue_azure_reconciliation_does_not_force_github_history(self):
         local = {"now": self.OLDER, "state": copy.deepcopy(self.state)}
         local["state"]["last_full_reconciliation"] = self.dates[-10]
-        published = seed.decode(seed.encode(self.config, self.NOW, self.state), self.config, self.now)
+        remote = {**self.state, "date_observed_at": dict.fromkeys(self.dates, self.NOW)}
+        published = seed.decode(_encode(self.config, self.NOW, remote), self.config, self.now)
         merged = seed.merge(local, published, self.config, self.now)
         refresh = health.select_rolling_refresh(self.config, self.NOW, merged)
         self.assertEqual(refresh["mode"], "incremental")
@@ -214,9 +338,11 @@ class PublishedSeedTests(unittest.TestCase):
         remote = copy.deepcopy(self.state)
         remote["records"].pop(0)
         remote["pr_ci_records"].clear()
-        published = seed.decode(seed.encode(self.config, self.NOW, remote), self.config, self.now)
+        remote["date_observed_at"] = dict.fromkeys(self.dates, self.NOW)
+        published = seed.decode(_encode(self.config, self.NOW, remote), self.config, self.now)
         merged = seed.merge({"now": self.OLDER, "state": self.state}, published, self.config, self.now)
-        for record, identifier in ((merged["records"][0], "github:1"), (merged["pr_ci_records"][0], "github:3")):
+        delivery = next(row for row in merged["records"] if row["source"] == "github")
+        for record, identifier in ((delivery, "github:1"), (merged["pr_ci_records"][0], "github:3")):
             self.assertEqual(record["identity"], identifier)
             self.assertEqual(record["source_refresh"]["status"], "carried_forward_unverified")
             self.assertEqual(record["source_refresh"]["first_missing_at"], self.NOW)
@@ -228,14 +354,15 @@ class PublishedSeedTests(unittest.TestCase):
         remote["records"][0]["final_conclusion"] = "success"
         day = self.dates[10]
         remote["date_observed_at"][day] = "2026-12-14T13:00:00Z"
-        published = seed.decode(seed.encode(self.config, self.NOW, remote), self.config, self.now)
+        remote["date_observed_at"][self.dates[-1]] = self.NOW
+        published = seed.decode(_encode(self.config, self.NOW, remote), self.config, self.now)
         merged = seed.merge({"now": self.OLDER, "state": self.state}, published, self.config, self.now)
-        self.assertEqual(merged["records"][0]["final_conclusion"], "failure")
+        self.assertEqual(next(row for row in merged["records"] if row["source"] == "github")["final_conclusion"], "failure")
 
     def test_incompatible_lane_is_not_reused(self):
         config = copy.deepcopy(self.config)
         config["lanes"][0]["event"] = "schedule"
-        remote = seed.decode(seed.encode(self.config, self.OLDER, self.state), config, self.now)
+        remote = seed.decode(_encode(self.config, self.OLDER, self.state), config, self.now)
         merged = seed.merge(None, remote, config, self.now)
         expected = sorted([self.github, *[lane["id"] for lane in config["lanes"]
                                           if lane["provider"] == sources.AZURE]])
@@ -245,7 +372,7 @@ class PublishedSeedTests(unittest.TestCase):
     def test_invalid_normalized_state_falls_back_to_local_cache(self):
         def invalid_cases():
             for category in ("record id", "attempt type", "lane membership", "evidence", "coverage"):
-                content = json.loads(seed.encode(self.config, self.OLDER, self.state))
+                content = json.loads(_encode(self.config, self.OLDER, self.state))
                 content.pop("sha256")
                 state = content["state"]
                 if category == "record id":
@@ -255,10 +382,10 @@ class PublishedSeedTests(unittest.TestCase):
                 elif category == "lane membership":
                     state["records"][0]["lane_id"] = "unknown"
                 elif category == "evidence":
-                    state["evidence"]["attempts"]["github:1:1"]["failed_test_cases"] = "2"
+                    state["evidence"]["attempts"]["github:microsoft/aspire:1:1"]["failed_test_cases"] = "2"
                 else:
-                    state["complete_dates"].append("2020-01-01")
-                yield category, gzip.compress(json.dumps({**content, "sha256": _digest(content)}).encode())
+                    state["coverage"][self.github]["date_observed_at"]["2020-01-01"] = self.OLDER
+                yield category, gzip.compress(_wire(content))
 
         with TemporaryDirectory(dir=".") as directory:
             path = Path(directory) / seed.FILENAME
@@ -274,7 +401,7 @@ class PublishedSeedTests(unittest.TestCase):
                     self.assertEqual(stderr.write.call_args_list[0].args[0], warning)
 
     def test_fetch_reads_one_raw_file_from_configured_branch(self):
-        response = io.BytesIO(gzip.compress(seed.encode(self.config, self.OLDER, self.state)))
+        response = io.BytesIO(gzip.compress(_encode(self.config, self.OLDER, self.state)))
         response.headers = {}
         env = {"ASPIRE_CI_SEED_REPOSITORY": "radical/aspire", "ASPIRE_CI_SEED_BRANCH": "test/seed"}
         with patch.dict(os.environ, env, clear=True), patch(
@@ -306,13 +433,13 @@ class PublishedSeedTests(unittest.TestCase):
                 seed.get(self.config, self.now)
 
     def test_count_limit_applies_before_records_are_exposed(self):
-        raw = seed.encode(self.config, self.OLDER, self.state)
+        raw = _encode(self.config, self.OLDER, self.state)
         for limit in ("MAX_RECORDS", "MAX_EVIDENCE"):
             with patch.object(seed, limit, 0), self.assertRaisesRegex(ValueError, "count limit"):
                 seed.decode(raw, self.config, self.now)
 
     def test_aged_seed_cannot_write_dates_outside_current_retention(self):
-        raw = seed.encode(self.config, self.OLDER, self.state)
+        raw = _encode(self.config, self.OLDER, self.state)
         later = self.now + health.dt.timedelta(days=1)
         _, state = seed.decode(raw, self.config, later)
         self.assertEqual(state["complete_dates"], self.dates[1:])

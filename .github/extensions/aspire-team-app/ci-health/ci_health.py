@@ -90,7 +90,7 @@ ROLLING_SOURCE_STATE_SCHEMA_VERSION = 5
 ROLLING_AZDO_OUTCOME_POLICY_VERSION = 1
 ROLLING_COLLECTION_POLICY = "through-invocation-v1"
 ROLLING_STATE_SHARD_PATH = re.compile(
-    r"rolling-state/(?:dates/\d{4}-\d{2}-\d{2}|evidence/github-[1-9]\d*)-[0-9a-f]{64}\.json"
+    r"rolling-state/(?:dates/\d{4}-\d{2}-\d{2}|evidence/(?:github-[1-9]\d*|azure-[0-9a-f]{64}))-[0-9a-f]{64}\.json"
 )
 ROLLING_CLASSIFICATION_CACHE_SCHEMA_VERSION = 2
 ROLLING_EVIDENCE_PARSER_VERSION = 3
@@ -304,6 +304,14 @@ def _rolling_json_digest(value):
     return hashlib.sha256(_rolling_json_bytes(value)).hexdigest()
 
 
+def _rolling_evidence_shard_id(key):
+    if re.fullmatch(r"github:[1-9]\d*:[1-9]\d*", key):
+        return key.rsplit(":", 1)[0].replace(":", "-")
+    if re.fullmatch(r"azure:[a-z0-9._~%-]+/[a-z0-9._~%-]+/[1-9]\d*:[1-9]\d*:1", key):
+        return "azure-" + _rolling_json_digest(key.rsplit(":", 1)[0])
+    return None
+
+
 def rolling_state_files(state):
     """Encode normalized state as a manifest and bounded date/run shards."""
     files = {}
@@ -320,12 +328,13 @@ def rolling_state_files(state):
         files[f"rolling-state/dates/{day}-{hashlib.sha256(content).hexdigest()}.json"] = content
     by_run = defaultdict(dict)
     for key, value in state["evidence"]["attempts"].items():
-        if not re.fullmatch(r"github:[1-9]\d*:[1-9]\d*", key):
+        shard_id = _rolling_evidence_shard_id(key)
+        if shard_id is None:
             raise ValueError("invalid evidence shard identity")
-        by_run[key.rsplit(":", 1)[0]][key] = value
+        by_run[shard_id][key] = value
     for run, attempts in sorted(by_run.items()):
         content = _rolling_json_bytes(attempts)
-        files[f"rolling-state/evidence/{run.replace(':', '-')}-"
+        files[f"rolling-state/evidence/{run}-"
               f"{hashlib.sha256(content).hexdigest()}.json"] = content
     for path, content in files.items():
         references[path] = hashlib.sha256(content).hexdigest()
@@ -393,9 +402,9 @@ def decode_rolling_source_state(manifest, read_shard):
                     raise ValueError(f"misplaced rolling state records: {path}")
                 state[key].extend(value[key])
         else:
-            run = Path(path).stem.rsplit("-", 1)[0].replace("-", ":", 1)
+            run = Path(path).stem.rsplit("-", 1)[0]
             if not isinstance(value, dict) or not value or any(
-                    not re.fullmatch(re.escape(run) + r":[1-9]\d*", key)
+                    _rolling_evidence_shard_id(key) != run
                     for key in value):
                 raise ValueError(f"invalid rolling evidence shard: {path}")
             state["evidence"]["attempts"].update(value)
@@ -1510,13 +1519,7 @@ def _project_azdo_build(build):
 def _apply_azdo_outcome_policy(record, lane):
     if record.get("source") != "azure-devops":
         return record
-    organization = lane["organization"]
-    project = lane["project"]
-    # Azure build IDs are not globally unique. Keep the original namespace for
-    # the Aspire pipelines so their retained IDs remain stable.
-    if (organization.casefold(), project.casefold()) != ("dnceng", "internal"):
-        record = {**record, "identity": f"azure-devops:{quote(organization.casefold(), safe='')}:"
-                  f"{quote(project.casefold(), safe='')}:{record['id']}"}
+    record = _scope_azure_row(record, lane)
     if record.get("outcome_policy_version") == ROLLING_AZDO_OUTCOME_POLICY_VERSION:
         return record
     # Retained builds include the provider result, so the policy can be applied
@@ -1526,6 +1529,25 @@ def _apply_azdo_outcome_policy(record, lane):
     return {**record, "initial_conclusion": conclusion, "final_conclusion": conclusion,
             "initial_attempt": 1 if conclusion else None, "counted": conclusion is not None,
             "outcome_policy_version": ROLLING_AZDO_OUTCOME_POLICY_VERSION}
+
+
+def _azdo_source_id(lane):
+    scope = "/".join(quote(lane[key].lower(), safe="").lower() for key in ("organization", "project"))
+    return f"azure:{scope}/{lane['definition_id']}"
+
+
+def _scope_azure_row(row, lane):
+    source_id = _azdo_source_id(lane)
+    return {**row, "source_id": source_id, "identity": f"{source_id}:{row['id']}"}
+
+
+def _scope_cached_azure_rows(state):
+    lanes = {lane["id"]: lane for lane in state["identity"]["lanes"]}
+    return {**state, "records": [
+        _scope_azure_row(row, lanes[row["lane_id"]])
+        if row.get("source") == "azure-devops" else row
+        for row in state["records"]
+    ]}
 
 
 def prepare_azdo_inputs(raw_dir, now, lane=None, expected_dates=None):
@@ -4709,7 +4731,7 @@ def collect_rolling_report(
                             ("records", "pr_ci_records", "complete_dates", "pr_ci_complete_dates"))
                     and isinstance(source_state.get("evidence"), dict)
                     and isinstance(source_state["evidence"].get("attempts"), dict)
-                    and all(re.fullmatch(r"github:[1-9]\d*:[1-9]\d*", key)
+                    and all(_rolling_evidence_shard_id(key) is not None
                             for key in source_state["evidence"]["attempts"])):
                 write_rolling_source_state(seed_dir / "rolling-source-state.json", source_state)
             else:
@@ -4858,6 +4880,11 @@ def collect_rolling_report(
         collection_checkpoint=collection_checkpoint,
         refresh_dates=lane_dates,
     )
+    for row in source_state["records"]:
+        if (row["source"] == "azure-devops"
+                and _day(row["created_at"]) not in lane_dates[row["lane_id"]]
+                and (key := f"{row['identity']}:1") in evidence_input.get("attempts", {})):
+            evidence_cache["attempts"][key] = evidence_input["attempts"][key]
     source_state["evidence"] = evidence_cache
     _write_json(diagnostics_path, diagnostics)
     if cache_path is not None:
@@ -5223,8 +5250,16 @@ def _rolling_reusable_lane_ids(source_state, config):
                         if record.get("source") == "azure-devops"
                         and record.get("outcome_policy_version") != ROLLING_AZDO_OUTCOME_POLICY_VERSION
                         and "provider_result" not in record}
+    def population(lane):
+        if lane is None or lane["provider"] != "azure-devops":
+            return lane
+        return {key: value for key, value in {
+            **lane, "branch": lane["branch"].removeprefix("refs/heads/"),
+            "event": "build", "source_id": _azdo_source_id(lane),
+        }.items() if key not in {"definition_name", "organization", "project"}}
+
     return {lane.get("id") for lane in prior
-            if isinstance(lane, dict) and current.get(lane.get("id")) == lane
+            if isinstance(lane, dict) and population(current.get(lane.get("id"))) == population(lane)
             and lane.get("id") not in missing_outcomes}
 
 
@@ -5557,9 +5592,13 @@ def select_rolling_refresh(config, now, source_state=None, force_full=False):
             set(pr_full_dates) - pr_complete_dates
         )
         seed_lane_coverage = source_state.get("seed_lane_coverage", {})
+        saved_coverage = source_state.get("lane_coverage", {})
+        last_full = source_state.get("last_full_reconciliation")
+        if any(set(value["dates"]) != (pr_complete_dates if lane_id == config["pr_ci"]["id"] else complete_dates)
+               or value["last_full"] != last_full for lane_id, value in saved_coverage.items()):
+            seed_lane_coverage = saved_coverage
         for coverage in seed_lane_coverage.values():
             missing_dates.update(set(full_dates) - set(coverage["dates"]))
-        last_full = source_state.get("last_full_reconciliation")
         days_since_last_full = _rolling_reconciliation_age(last_full, full_dates[-1])
     if force_full:
         mode = "forced-full"
@@ -5616,7 +5655,7 @@ def select_rolling_refresh(config, now, source_state=None, force_full=False):
         if mode in ("incremental", "weekly-recheck") and reusable:
             if not seed_lane_coverage:
                 return selected_dates
-            coverage = seed_lane_coverage[lane_id]
+            coverage = seed_lane_coverage.get(lane_id, {"dates": [], "last_full": None})
             lane_missing = set(full) - set(coverage["dates"])
             age = _rolling_reconciliation_age(coverage["last_full"], full[-1])
             if age is not None and 0 <= age < ROLLING_RECHECK_INTERVAL_DAYS:
@@ -5697,6 +5736,8 @@ def merge_rolling_source_state(
     pr_refresh_dates=None,
 ):
     config = validate_rolling_config(config)
+    if isinstance(source_state, dict) and source_state.get("identity", {}).get("lanes") is not None:
+        source_state = _scope_cached_azure_rows(source_state)
     full_dates = set(_rolling_dates(now, _rolling_source_retention_days(config)))
     # refresh_dates is one date set for every lane, or {lane_id: dates} when lanes
     # refresh different dates (a newly added lane collects its full history).
@@ -5705,7 +5746,7 @@ def merge_rolling_source_state(
         for lane in config["lanes"]
     }
     all_refresh_dates = set().union(*lane_refresh_dates.values())
-    pr_refresh_dates = set(pr_refresh_dates or all_refresh_dates)
+    pr_refresh_dates = set(all_refresh_dates if pr_refresh_dates is None else pr_refresh_dates)
     # A date counts as freshly observed only when every lane and PR CI refreshed it; a
     # newly added lane collecting old dates must not make the other lanes' cached
     # records for those dates look re-verified.
@@ -5795,13 +5836,14 @@ def merge_rolling_source_state(
         else source_state.get("last_full_reconciliation")
     )
     pr_full_dates = set(full_dates)
-    if mode == "incremental" and (coverage := source_state.get("seed_lane_coverage")):
-        # Consolidate the temporary merge coverage into the completed cache.
+    if mode == "incremental" and (coverage := source_state.get("seed_lane_coverage", source_state.get("lane_coverage"))):
+        # A partial refresh cannot advance every lane's reconciliation date.
         recheck_dates = _rolling_recheck_dates(sorted(full_dates))
-        last_full = min(
-            max(full_dates) if refreshed >= recheck_dates else coverage[lane_id]["last_full"]
+        reconciliations = [
+            max(full_dates) if refreshed >= recheck_dates else coverage.get(lane_id, {}).get("last_full")
             for lane_id, refreshed in (*lane_refresh_dates.items(), (config["pr_ci"]["id"], pr_refresh_dates))
-        )
+        ]
+        last_full = min(reconciliations) if all(reconciliations) else None
     pr_records = list(retained_missing["pr_ci_records"])
     if isinstance(source_state, dict):
         pr_records.extend(
@@ -5825,10 +5867,29 @@ def merge_rolling_source_state(
             str(record.get("id") or ""),
         )
     )
+    coverage = {}
+    prior = source_state or {}
+    prior_coverage = prior.get("seed_lane_coverage", prior.get("lane_coverage", {}))
+    for lane_id, refreshed in (*lane_refresh_dates.items(), (config["pr_ci"]["id"], pr_refresh_dates)):
+        pr = lane_id == config["pr_ci"]["id"]
+        previous = {}
+        if compatible_source and (pr or lane_id in reusable_lanes):
+            previous = prior_coverage.get(lane_id, {
+                "dates": prior.get("pr_ci_complete_dates" if pr else "complete_dates", []),
+                "date_observed_at": prior.get("date_observed_at") or {},
+                "last_full": prior.get("last_full_reconciliation"),
+            })
+        dates = full_dates & (set(previous.get("dates", ())) | refreshed)
+        stamps = previous.get("date_observed_at", {})
+        reconciled = max(full_dates) if refreshed >= _rolling_recheck_dates(sorted(full_dates)) else previous.get("last_full")
+        coverage[lane_id] = {"dates": sorted(dates), "last_full": reconciled,
+                             "date_observed_at": {day: now_text if day in refreshed else stamps[day]
+                                                  for day in dates if day in refreshed or stamps.get(day)}}
     return {
         "schema_version": ROLLING_SOURCE_STATE_SCHEMA_VERSION,
         "identity": _rolling_source_state_identity(config),
         "last_full_reconciliation": last_full,
+        "lane_coverage": coverage,
         "date_observed_at": {
             day: now_text if day in observed_dates else (
                 (source_state.get("date_observed_at") or {}).get(day)

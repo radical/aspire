@@ -110,19 +110,22 @@ def build_report(data, state, *, rendered_at):
     prior = _dates(today - dt.timedelta(days=7), 7)
     chart_dates = _dates(today, health.ROLLING_DISPLAY_DAYS)
     start48 = cutoff - dt.timedelta(hours=48)
-    covered = set(state.get("complete_dates", []))
+    lane_coverage = state.get("lane_coverage", state.get("seed_lane_coverage"))
 
-    def latest(records, *, pr=False, lane=None):
+    def latest(records, coverage, *, pr=False, lane=None):
         result = _latest(records, cutoff, pr=pr, lane=lane)
         if result is not None:
             day = result["triggered_at"][:10]
-            result["collection_cutoff"] = (state.get("date_observed_at") or {}).get(day)
+            result["collection_cutoff"] = coverage.get(day)
             result["cached"] = day in data.get("collection", {}).get("reused_dates", [])
         return result
 
     delivery = {"github-actions": [], "azure-devops": []}
     lower = []
     for lane in data["config"]["lanes"]:
+        observation = lane_coverage.get(lane["id"], {}) if lane_coverage is not None else {
+            "dates": state.get("complete_dates", []), "date_observed_at": state.get("date_observed_at") or {}}
+        covered = set(observation.get("dates", ()))
         records = [row for row in state["records"] if row["lane_id"] == lane["id"]]
         activity = [_timestamp(row["created_at"]) for row in records]
         last_activity = max((timestamp for timestamp in activity if timestamp <= cutoff
@@ -144,7 +147,7 @@ def build_report(data, state, *, rendered_at):
             "prior": _period(records, prior, covered,
                              _timestamp(prior[0] + "T00:00:00Z"),
                              _timestamp(current[0] + "T00:00:00Z") - dt.timedelta(microseconds=1)),
-            "latest": latest(records, lane=lane),
+            "latest": latest(records, observation.get("date_observed_at", {}), lane=lane),
             "recent": _recent(records, cutoff, covered, data.get("collection", {}), lane),
             "recent_coverage": sorted(day for day in covered if day <= today.isoformat()),
             "daily": [],
@@ -185,8 +188,10 @@ def build_report(data, state, *, rendered_at):
         else:
             delivery[lane["provider"]].append(summary)
     lower.sort(key=lambda lane: (not lane["id"].startswith("github-"), lane["id"]))
-    pr_covered = set(state.get("pr_ci_complete_dates", []))
     pr_config = data["config"].get("pr_ci", {})
+    pr_observation = lane_coverage.get(pr_config.get("id"), {}) if lane_coverage is not None else {
+        "dates": state.get("pr_ci_complete_dates", []), "date_observed_at": state.get("date_observed_at") or {}}
+    pr_covered = set(pr_observation.get("dates", ()))
     pr_records = []
     for row in state.get("pr_ci_records", []):
         created_at = _timestamp(row["created_at"])
@@ -234,13 +239,13 @@ def build_report(data, state, *, rendered_at):
                 "last_48h": pr_period(_dates(today, (today - start48.date()).days + 1), start=start48),
                 "current": pr_period(current), "prior": pr_period(prior), "trend": pr_trend,
                 "daily": pr_daily,
-                "latest": latest([row for row, _ in pr_records], pr=True),
+                "latest": latest([row for row, _ in pr_records], pr_observation.get("date_observed_at", {}), pr=True),
                 "url": (f"https://github.com/{health.github_repository()}/actions/workflows/"
                         f'{pr_config.get("workflow", "ci.yml")}'
                         f'?query=event%3A{pr_config.get("event", "pull_request")}')},
             "freshness": {
                 "mode": data.get("collection", {}).get("mode", "unavailable"),
-                "collection_cutoffs": {day: collection_cutoffs.get(day) for day in sorted(covered)},
+                "collection_cutoffs": {day: collection_cutoffs.get(day) for day in state.get("complete_dates", ())},
                 "cached_dates": data.get("collection", {}).get("reused_dates", []),
                 "last_full_reconciliation": data.get("collection", {}).get(
                     "reuse_provenance", {}).get("last_full_reconciliation"),

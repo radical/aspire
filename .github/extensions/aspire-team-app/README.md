@@ -296,6 +296,12 @@ publish snapshots. The canvas displays the shared snapshot cutoff when the
 report used one. Repositories without full collection configured show only
 their latest source status.
 
+The canvas reads envelope v3/state v6 only; an older published snapshot falls
+back to local collection with a warning. A mixed snapshot supplied locally
+can seed compatible Azure lanes without mixing build IDs from different
+pipelines. Coverage is tracked per lane. Azure retry details are not shown in
+the report, and release discovery still runs locally.
+
 Generated reports are stored under
 `~/.local/share/github-workflows/aspire-team-ci-health-runs/<owner>/<name>/`.
 Concurrent requests for the same repository share one collection.
@@ -405,7 +411,7 @@ validated, but Azure collection stops before credential lookup or network I/O.
 The seed uses envelope v3, state v6, and evidence cache v3. A regular refresh
 does not reuse envelope v2/state v5; use the default-branch workflow's manual
 **rebuild** option for the cutover. The canvas reader must support v3 before
-switching to the rebuilt snapshot.
+switching to the rebuilt snapshot; use a canvas version that reads v3.
 
 | Area | Snapshot contract |
 |---|---|

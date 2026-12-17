@@ -185,7 +185,7 @@ def _published_state(local, config, now):
         return None, None, None
     try:
         repository, branch = published_seed.location()
-        seed = published_seed.get(config, now, repository=repository, branch=branch)
+        seed = published_seed.get(config, now, repository=repository, branch=branch, reuse_compatible=True)
         merged = published_seed.merge(local, seed, config, now)
         metadata = {"kind": "published_seed", "cutoff": _iso(seed[0]),
                     "repository": repository, "branch": branch} if merged is not None else None
@@ -274,9 +274,8 @@ def run(out, config_path=None):
 
     store = SharedJsonStore()
     seed, expected_digest, seed_source = _seed(store, config, now)
-    # The public seed can warm GitHub lanes, but only the local store can supply
-    # Azure DevOps observations. Keep the local digest for the final write so
-    # another canvas instance's newer collection is not overwritten.
+    # Keep the local digest for the final write so another canvas instance's
+    # newer collection is not overwritten by observations from the shared seed.
     merged, seed_metadata, seed_warning = _published_state(seed, config, now)
     if seed_metadata is None:
         seed_metadata = {"kind": "local_cache" if seed is not None else "none"}

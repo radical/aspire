@@ -379,6 +379,8 @@ class LaneCacheTests(unittest.TestCase):
         config = self.config("github-ci-main", "azdo-internal-main")
         state = self.collected(config)
         state["last_full_reconciliation"] = self.full[-1 - health.ROLLING_RECHECK_INTERVAL_DAYS]
+        for lane in state["lane_coverage"].values():
+            lane["last_full"] = state["last_full_reconciliation"]
         recheck = self.full[-health.ROLLING_RECHECK_DAYS:]
 
         refresh = health.select_rolling_refresh(config, self.NOW, state)
