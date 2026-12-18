@@ -24,7 +24,8 @@ public abstract partial class AnalyzeCiFailureScenario
         IReadOnlyDictionary<string, string>? environment = null,
         string runId = "123",
         string? runAttempt = "2",
-        bool useWorkflowAdapter = false)
+        bool useWorkflowAdapter = false,
+        bool useAnalyzeUrl = false)
     {
         var responses = Directory.CreateDirectory(Path.Combine(_workspace.Path, "responses")).FullName;
         var runnerFailure = scenario.StartsWith("runner-", StringComparison.Ordinal);
@@ -36,6 +37,7 @@ public abstract partial class AnalyzeCiFailureScenario
         {
             ["id"] = scenario == "wrong-run" ? 999 : 123,
             ["run_attempt"] = scenario == "wrong-attempt" ? 3 : 2,
+            ["status"] = scenario is "queued" or "in_progress" ? scenario : "completed",
             ["path"] = ".github/workflows/ci.yml",
             ["event"] = scenario == "main" ? "push" : "pull_request",
             ["head_branch"] = scenario == "main" ? "main" : "feature",
@@ -231,7 +233,13 @@ public abstract partial class AnalyzeCiFailureScenario
             (await RunProcessAsync(
                 "git",
                 ["--no-pager", "remote", "add", "origin",
-            Path.Combine(_workspace.Path, scenario == "history-transport" ? "missing.git" : "remote.git")])).ExitCode);
+            Path.Combine(_workspace.Path, scenario == "history-transport" || useAnalyzeUrl ? "missing.git" : "remote.git")])).ExitCode);
+        if (useAnalyzeUrl)
+        {
+            Assert.Equal(0, (await RunProcessAsync("git",
+                ["--no-pager", "config", "--local", $"url.{Path.Combine(_workspace.Path, "remote.git")}.insteadOf",
+                    "https://github.com/microsoft/aspire.git"])).ExitCode);
+        }
         if (scenario.StartsWith("stored-history", StringComparison.Ordinal))
         {
             Assert.Equal(0, (await RunProcessAsync("git", ["--no-pager", "clone", "remote.git", "history-seed"])).ExitCode);
@@ -290,6 +298,12 @@ public abstract partial class AnalyzeCiFailureScenario
             run, jobs, artifactPages);
         _collectionFixture = fixture;
         List<string> command = [];
+        if (useAnalyzeUrl)
+        {
+            var url = $"https://github.com/microsoft/aspire/actions/runs/{runId}";
+            command.AddRange(["analyze", runAttempt is null ? url : $"{url}/attempts/{runAttempt}"]);
+            return await RunCommandAsync(command, variables, () => CreateGitHubClient(fixture));
+        }
         if (useWorkflowAdapter)
         {
             command.AddRange(["collect", "--repo", variables["GITHUB_REPOSITORY"],

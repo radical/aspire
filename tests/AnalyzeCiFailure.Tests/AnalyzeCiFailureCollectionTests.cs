@@ -11,6 +11,48 @@ namespace Infrastructure.Tests;
 /// <summary>Exercises workflow-run admission, evidence acquisition and incomplete-result handling through the CLI.</summary>
 public sealed partial class AnalyzeCiFailureCollectionTests(ITestOutputHelper output) : AnalyzeCiFailureScenario(output)
 {
+    [Theory]
+    [InlineData(null, "GET /repos/microsoft/aspire/actions/runs/123")]
+    [InlineData("2", "GET /repos/microsoft/aspire/actions/runs/123/attempts/2")]
+    [RequiresTools(["git"])]
+    public async Task AnalyzeUrlCollectsGitHubRunEvidence(string? attempt, string expectedMetadataRequest)
+    {
+        var result = await RunCollectionAsync(runAttempt: attempt, useAnalyzeUrl: true);
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains(expectedMetadataRequest, CollectionRequests);
+        var outcome = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "collection-outcome.json")))!;
+        Assert.Equal("123", outcome["run_id"]!.GetValue<string>());
+        Assert.Equal(2, outcome["run_attempt"]!.GetValue<int>());
+        Assert.True(outcome["has_work"]!.GetValue<bool>());
+        Assert.False(File.Exists(Path.Combine(_workspace.Path, "workflow-output")));
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
+    public async Task AnalyzeUrlKeepsLimitedGitHubReportLocal()
+    {
+        var result = await RunCollectionAsync("missing-artifact", useAnalyzeUrl: true,
+            environment: new Dictionary<string, string> { ["GITHUB_STEP_SUMMARY"] = Path.Combine(_workspace.Path, "step-summary") });
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("Structured test results are unavailable",
+            await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "limited-analysis.md")));
+        Assert.DoesNotContain("::notice::Limited CI analysis", result.Output, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(_workspace.Path, "step-summary")));
+    }
+
+    [Theory]
+    [InlineData("queued", null)]
+    [InlineData("in_progress", "2")]
+    [RequiresTools(["git"])]
+    public async Task AnalyzeUrlDoesNotTreatAnUnfinishedGitHubAttemptAsNoWork(string status, string? attempt)
+    {
+        var result = await RunCollectionAsync(status, runAttempt: attempt, useAnalyzeUrl: true);
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("has not completed", result.Output, StringComparison.Ordinal);
+        var outcome = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(EvidenceDirectory, "collection-outcome.json")))!;
+        Assert.Equal("failed", outcome["status"]!.GetValue<string>());
+    }
+
     [Fact]
     [RequiresTools(["git"])]
     public async Task CompletedJobsCannotClaimRunnerLossFromMatchingWorkflowAnnotations()
