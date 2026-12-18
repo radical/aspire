@@ -24,7 +24,7 @@ public sealed partial class AnalyzeCiFailureWorkflowCommandsTests
     [InlineData("https://github.com@elsewhere.example/microsoft/aspire/actions/runs/123", "Expected an HTTPS")]
     public async Task AnalyzeUrlRejectsUnsupportedScopeBeforeCollecting(string url, string message)
     {
-        var result = await RunValidatorCommandAsync(["analyze", url]);
+        var result = await RunCommandAsync(["analyze", url]);
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains(message, result.Output, StringComparison.Ordinal);
@@ -34,7 +34,7 @@ public sealed partial class AnalyzeCiFailureWorkflowCommandsTests
     [Fact]
     public async Task AnalyzeUrlSelectsAzureAuthenticationForBuildLinks()
     {
-        var result = await RunValidatorCommandAsync(
+        var result = await RunCommandAsync(
             ["analyze", "https://dev.azure.com/example/Build%20Lab/_build/results?buildId=42"],
             new Dictionary<string, string> { ["ASPIRE_AZURE_DEVOPS_ACCESS_TOKEN"] = "" });
 
