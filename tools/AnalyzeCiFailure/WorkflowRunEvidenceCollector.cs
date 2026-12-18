@@ -709,6 +709,7 @@ internal sealed partial class WorkflowRunEvidenceCollector
                     {
                         job = expectation.JobName,
                         artifact = expectation.ArtifactName,
+                        results_required = expectation.RequiresResults,
                         ids = selected.Select(selection => GetValueText(selection.Artifact.Id)).ToArray()
                     });
             }

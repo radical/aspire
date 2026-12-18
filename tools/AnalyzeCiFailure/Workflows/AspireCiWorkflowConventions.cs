@@ -129,11 +129,8 @@ internal sealed partial class AspireCiWorkflowConventions : IGitHubWorkflowConve
         }
         if (required)
         {
-            // A job that failed before running tests, e.g. at "Build test project" after a compile error, produces
-            // no TRX files, so its logs artifact is optional. A broad compile error fails dozens of test jobs, and
-            // requiring their logs would exceed the download budget and skip the analysis entirely. Require results
-            // unless the test-execution steps from run-tests.yml are present and were all skipped; a missing step
-            // list or an interrupted step leaves the job ambiguous.
+            // A broad compile failure can skip dozens of test jobs. Requiring their logs would
+            // exhaust the download budget even though they never produced TRX files.
             return [new(
                 name,
                 $"logs-{match.Groups["short"].Value}-{match.Groups["runner"].Value}",
@@ -157,12 +154,8 @@ internal sealed partial class AspireCiWorkflowConventions : IGitHubWorkflowConve
     }
 
     internal static TestEvidencePolicy ReusableTestEvidencePolicy(JsonObject job)
-    {
-        var testSteps = (job["steps"] as JsonArray ?? [])
-            .Where(step => TestExecutionStepNameRegex().IsMatch(Text(Field(step, "name")) ?? "")).ToArray();
-        return testSteps.Length > 0 && testSteps.All(step => Text(Field(step, "conclusion")) == "skipped")
+        => TestsWereSkippedAfterFailure(job, job["steps"] as JsonArray ?? [])
             ? TestEvidencePolicy.OptionalDiagnostics : TestEvidencePolicy.Required;
-    }
 
     internal static bool OnlyPropagatesDependencyFailure(JsonObject job)
     {
@@ -172,10 +165,40 @@ internal sealed partial class AspireCiWorkflowConventions : IGitHubWorkflowConve
             failedSteps.All(step => Text(Field(step, "name")) is "Fail if any dependency failed" or "Check dependent jobs failed");
     }
 
+    private static bool TestsWereSkippedAfterFailure(JsonObject job, JsonArray steps)
+    {
+        if (Text(job["status"]) != "completed" || Text(job["conclusion"]) != "failure" ||
+            steps.Any(step => Text(Field(step, "status")) != "completed" ||
+                Text(Field(step, "conclusion")) is not ("success" or "failure" or "skipped") ||
+                Field(step, "number") is not JsonValue number || !number.TryGetValue<int>(out var value) || value <= 0))
+        {
+            return false;
+        }
+
+        // Require the complete execution-step inventory from run-tests.yml. Missing or
+        // renamed steps cannot prove non-execution. GitHub gives skipped steps a
+        // started_at too: {"status":"completed","conclusion":"skipped",...}.
+        var tests = steps.Where(step => Text(Field(step, "name")) is
+            "Run tests (Linux/macOS)" or "Run tests (Windows)" or
+            "Run nuget dependent tests (Linux/macOS)" or "Run nuget dependent tests (Windows)").ToArray();
+        if (tests.Length != 4 || tests.Select(step => Text(Field(step, "name"))).Distinct().Count() != 4 ||
+            steps.Any(step => Text(Field(step, "conclusion")) != "skipped" &&
+                TestExecutionStepNameRegex().IsMatch(Text(Field(step, "name")) ?? "")) ||
+            steps.Select(step => Field(step, "number")!.GetValue<int>()).Distinct().Count() != steps.Count)
+        {
+            return false;
+        }
+
+        var firstTest = tests.Min(step => Field(step, "number")!.GetValue<int>());
+
+        // A later diagnostics upload can fail even when setup prevented test execution.
+        return steps.Any(step => Text(Field(step, "conclusion")) == "failure" &&
+            Field(step, "number")!.GetValue<int>() < firstTest);
+    }
+
     [GeneratedRegex(@"^Tests / (No-package tests|Package tests - (Linux|Windows|macOS)|CLI archive tests)( \(| / )")]
     private static partial Regex RequiredTestJobNameRegex();
 
-    // Matches run-tests.yml steps such as "Run tests (Windows)" and "Run nuget dependent tests (Linux/macOS)".
     [GeneratedRegex(@"^Run (nuget dependent )?tests \(")]
     private static partial Regex TestExecutionStepNameRegex();
 
