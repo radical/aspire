@@ -162,7 +162,7 @@ internal static partial class AnalysisCommands
                 progress.SubjectPrNumber = analysis.Bundle.SubjectPr?.Number;
                 progress.HasRelevantFailures = true;
                 progress.Stage = "publication";
-                await new AnalysisPublisher(
+                var pending = await new AnalysisPublisher(
                     workingDirectory,
                     scratch.Requests,
                     historyDirectory,
@@ -173,7 +173,13 @@ internal static partial class AnalysisCommands
                     github,
                     checksGitHub ?? github)
                     .PublishAsync(analysis, ct);
-                await invocation.WriteDiagnosticsAsync("published");
+                await invocation.WriteDiagnosticsAsync(pending > 0 ? "pending" : "published");
+                if (pending > 0)
+                {
+                    AnalysisCommandContext.Output.WriteLine($"::notice::{pending} cause issues remain pending. Continue publication with the same evidence and proposal.");
+                    return 3;
+                }
+                return 0;
             }
             catch (Exception error)
             {
@@ -184,7 +190,6 @@ internal static partial class AnalysisCommands
                 throw;
             }
 
-            return 0;
         }));
 
         return rootCommand;
@@ -381,7 +386,8 @@ internal static partial class AnalysisCommands
                 AnalysisCommandContext.GetEnvironmentVariable("PUBLICATION_RESULT"),
                 AnalysisCommandContext.GetEnvironmentVariable("COLLECTION_STATUS"),
                 AnalysisCommandContext.GetEnvironmentVariable("COLLECTION_RESULT"),
-                AnalysisCommandContext.GetEnvironmentVariable("FALLBACK_OUTCOME"));
+                AnalysisCommandContext.GetEnvironmentVariable("FALLBACK_OUTCOME"),
+                AnalysisCommandContext.GetEnvironmentVariable("SOURCE_EVENT"));
             return Task.FromResult(result: 0);
         }));
         fallback.SetAction((result, ct) => AnalysisCommands.ExecuteAsync(

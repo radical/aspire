@@ -62,6 +62,7 @@ internal sealed class AnalysisProgress
     internal string? HeadSha { get; set; }
     internal string? RunUrl { get; set; }
     internal RunScope? RunScope { get; set; }
+    internal string? SourceEvent { get; set; }
     internal long? SubjectPrNumber { get; set; }
     internal AnalysisDiagnostics Diagnostics { get; } = new();
     internal string Stage { get => Diagnostics.Stage; set => Diagnostics.EnterStage(value); }
@@ -88,6 +89,7 @@ internal sealed class AnalysisProgress
         HeadSha = HeadSha,
         RunUrl = RunUrl,
         RunScope = RunScope,
+        SourceEvent = SourceEvent,
         SubjectPrNumber = SubjectPrNumber,
         Problems = Problems.Select(problem => problem.Problem).ToImmutableArray(),
     };
@@ -105,6 +107,8 @@ internal sealed record AnalysisOutcome
     public required string? HeadSha { get; init; }
     public required string? RunUrl { get; init; }
     public required RunScope? RunScope { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceEvent { get; init; }
     public required long? SubjectPrNumber { get; init; }
     public required ImmutableArray<AnalysisProblem> Problems { get; init; }
 }
