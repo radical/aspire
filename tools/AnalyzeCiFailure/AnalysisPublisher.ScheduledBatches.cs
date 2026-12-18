@@ -52,7 +52,7 @@ internal sealed partial class AnalysisPublisher
         // intact; issue occurrence receipts recover creates whose link push was lost.
         await PersistOccurrencesAsync(analysis, analysis.CapturedPublication, runId, prepared, history,
             remaining.Select(item => item.Cause.Id).ToArray());
-        await PublishIssuesAsync(analysis, analysis.CapturedPublication, runId, batch, destinations, allowSkippedBodies: false);
+        await PublishIssuesAsync(analysis, analysis.CapturedPublication, runId, batch, destinations, allowSkippedBodies: false, adoptionDraft: null);
 
         var pendingIds = remaining.Skip(batch.Count).Select(item => item.Cause.Id).ToArray();
         var runPath = history.RunPath(GetValueText(runId));
