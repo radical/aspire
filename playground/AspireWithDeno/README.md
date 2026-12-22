@@ -20,7 +20,7 @@ application-level SDK wiring.
 
 ## Prerequisites
 
-- [Aspire CLI](https://learn.microsoft.com/dotnet/aspire/) on PATH
+- [Aspire CLI](https://aspire.dev/get-started/install-cli/) on PATH
 - [Deno](https://docs.deno.com/runtime/getting_started/installation/) on PATH
 - Node.js (used to host the TypeScript AppHost itself)
 
