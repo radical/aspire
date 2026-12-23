@@ -1,0 +1,75 @@
+name: Azure SQL emulator LSA recovery probe
+
+# Investigation only (microsoft/aspire#22919, PR #23217). Not for merge.
+# Starts the pinned Azure SQL emulator image on fresh volumes, 3 at a time
+# (upstream microsoft/mssql-docker#974 measured a higher crash rate under concurrent starts).
+# When a start crashes with "[AppLoader] Failed to load LSA", the container and volume are
+# removed and a fresh container is started on a fresh volume, either immediately (arm=now)
+# or after 30 s (arm=delay), alternating. The result line records whether that retry got ready.
+on:
+  push:
+    branches: [cif/22919-lsa-recovery-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMG: mcr.microsoft.com/mssql/azure-sql-db-server@sha256:2d19877a3d2e3fa1bc189a047513649490dde56e01072c41975c8522f1ae5601
+      ROUNDS: "12"
+      CONC: "3"
+    steps:
+      - name: Pull image
+        run: docker pull -q "$IMG"
+      - name: Probe
+        shell: bash
+        run: |
+          set -u
+          ready_marker="InsertDbName successful for database master"
+          start_one() {
+            local n=$1
+            docker volume rm -f "$n" >/dev/null 2>&1 || true
+            docker run -d --name "$n" -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Test-Passw0rd!' -v "$n:/var/opt/mssql" "$IMG" >/dev/null
+            for t in $(seq 1 180); do
+              if docker logs "$n" 2>&1 | grep -q "$ready_marker"; then echo ready; return; fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "$n")" = false ]; then
+                local code; code=$(docker inspect -f '{{.State.ExitCode}}' "$n")
+                if docker logs "$n" 2>&1 | grep -q "\[AppLoader\] Failed to load LSA"; then echo "crash-lsa:$code"; else echo "exit-other:$code"; fi
+                return
+              fi
+              sleep 1
+            done
+            echo timeout
+          }
+          cleanup() { docker rm -f "$1" >/dev/null 2>&1; docker volume rm -f "$1" >/dev/null 2>&1; true; }
+          mkdir -p out
+          crashes=0
+          for r in $(seq 1 "$ROUNDS"); do
+            for c in $(seq 1 "$CONC"); do
+              ( n="p${{ matrix.runner }}-$r-$c"; o=$(start_one "$n"); line="runner=${{ matrix.runner }} round=$r slot=$c first=$o"
+                if [[ $o == crash-lsa* ]]; then
+                  docker logs -t "$n" > "out/$n.log" 2>&1
+                  cleanup "$n"
+                  arm=now; if (( (r + c) % 2 == 0 )); then arm=delay; sleep 30; fi
+                  o2=$(start_one "$n-retry"); line="$line arm=$arm retry=$o2"
+                  docker logs -t "$n-retry" > "out/$n-retry.log" 2>&1
+                  cleanup "$n-retry"
+                fi
+                cleanup "$n"; echo "$line" | tee -a out/results.txt ) &
+            done
+            wait
+          done
+          echo "== summary"; awk '{print $4, $5, $6}' out/results.txt | sort | uniq -c
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: probe-${{ matrix.runner }}
+          path: out/
+          retention-days: 14
