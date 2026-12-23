@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40]
+        runner: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -55,6 +55,7 @@ jobs:
           # Background CPU load approximates the contention of the full Hosting.Azure suite in CI.
           for i in $(seq 1 "$CPU_BURNERS"); do (while :; do :; done) & done
           for r in $(seq 1 "$ROUNDS"); do
+            pids=()
             for c in $(seq 1 "$CONC"); do
               ( n="p${{ matrix.runner }}-$r-$c"; o=$(start_one "$n"); line="runner=${{ matrix.runner }} round=$r slot=$c first=$o"
                 if [[ $o != ready ]]; then
@@ -66,8 +67,10 @@ jobs:
                   cleanup "$n-retry"
                 fi
                 cleanup "$n"; echo "$line" | tee -a out/results.txt ) &
+              pids+=($!)
             done
-            wait
+            # Wait only for this round's starts; the CPU burners never exit.
+            wait "${pids[@]}"
           done
           echo "== summary"; awk '{print $4, $5, $6}' out/results.txt | sort | uniq -c
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
