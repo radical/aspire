@@ -2,7 +2,8 @@ name: Azure SQL emulator LSA recovery probe
 
 # Investigation only (microsoft/aspire#22919, PR #23217). Not for merge.
 # Starts the pinned Azure SQL emulator image on fresh volumes, 3 at a time
-# (upstream microsoft/mssql-docker#974 measured a higher crash rate under concurrent starts).
+# plus background CPU load (upstream microsoft/mssql-docker#974 measured a higher crash rate under
+# concurrent starts). Any failed start is retried on a fresh volume and its logs are kept.
 # When a start crashes with "[AppLoader] Failed to load LSA", the container and volume are
 # removed and a fresh container is started on a fresh volume, either immediately (arm=now)
 # or after 30 s (arm=delay), alternating. The result line records whether that retry got ready.
@@ -18,13 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]
+        runner: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       IMG: mcr.microsoft.com/mssql/azure-sql-db-server@sha256:2d19877a3d2e3fa1bc189a047513649490dde56e01072c41975c8522f1ae5601
-      ROUNDS: "12"
-      CONC: "3"
+      ROUNDS: "10"
+      CONC: "6"
+      CPU_BURNERS: "2"
     steps:
       - name: Pull image
         run: docker pull -q "$IMG"
@@ -50,11 +52,12 @@ jobs:
           }
           cleanup() { docker rm -f "$1" >/dev/null 2>&1; docker volume rm -f "$1" >/dev/null 2>&1; true; }
           mkdir -p out
-          crashes=0
+          # Background CPU load approximates the contention of the full Hosting.Azure suite in CI.
+          for i in $(seq 1 "$CPU_BURNERS"); do (while :; do :; done) & done
           for r in $(seq 1 "$ROUNDS"); do
             for c in $(seq 1 "$CONC"); do
               ( n="p${{ matrix.runner }}-$r-$c"; o=$(start_one "$n"); line="runner=${{ matrix.runner }} round=$r slot=$c first=$o"
-                if [[ $o == crash-lsa* ]]; then
+                if [[ $o != ready ]]; then
                   docker logs -t "$n" > "out/$n.log" 2>&1
                   cleanup "$n"
                   arm=now; if (( (r + c) % 2 == 0 )); then arm=delay; sleep 30; fi
