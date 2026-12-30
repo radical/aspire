@@ -927,7 +927,7 @@ UPDATE todos SET status = 'done' WHERE id = 'verify-ci';
 
 ### 6.5: DO NOT Unquarantine or Close the Issue
 
-**Important policy**: A code fix alone is not sufficient to unquarantine a test. The test must have **zero failures for 21 consecutive days on every OS its test project runs on** in the quarantine CI runs before it can be unquarantined. See `docs/unquarantine-policy.md`.
+**Important policy**: A code fix alone is not sufficient to unquarantine a test. The test must have **zero failures for 21 consecutive days on every OS the test runs on** in the quarantine CI runs before it can be unquarantined: the OSes its project runs on there, except an OS where the test is skipped by design (for example a container test on Windows). See `docs/unquarantine-policy.md`.
 
 - **DO NOT** remove the `[QuarantinedTest]` attribute
 - **DO NOT** close the tracking issue
