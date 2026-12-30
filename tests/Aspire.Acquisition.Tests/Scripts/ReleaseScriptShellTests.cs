@@ -160,6 +160,7 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
             ARCH='x64'
             DRY_RUN=false
             get_latest_stable_version() { return 1; }
+            secure_curl() { printf 'https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz'; }
             download_file() { printf '%s\n' "$1" >> '{{capturePath}}'; return 0; }
             validate_checksum() { return 0; }
             install_archive() {
@@ -178,8 +179,8 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
         var downloads = await File.ReadAllLinesAsync(capturePath);
         Assert.Equal(
             [
-                "https://aka.ms/dotnet/9/aspire/ga/daily/aspire-cli-linux-x64.tar.gz",
-                "https://aka.ms/dotnet/9/aspire/ga/daily/aspire-cli-linux-x64.tar.gz.sha512"
+                "https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz",
+                "https://ci.dot.net/public-checksums/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz.sha512"
             ],
             downloads);
     }
@@ -232,11 +233,9 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
     [Theory]
     [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily")]
     [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily")]
-    public async Task NonReleaseQuality_DoesNotCallReleaseResolution(string quality, string expectedBaseUrl)
+    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl)
     {
-        // GitHub release resolution (and therefore the github.com/.../releases/download URL) is
-        // reserved for the stable 'release' quality. dev/staging installs must always use their
-        // aka.ms channel URL and never resolve or land on a GitHub release asset.
+        // dev/staging resolve their archive alias once, then use the same build for both downloads.
         using var env = new TestEnvironment();
         var installPath = Path.Combine(env.TempDirectory, "install");
         var tempDir = Path.Combine(env.TempDirectory, "download");
@@ -252,6 +251,10 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
             ARCH='x64'
             DRY_RUN=false
             get_latest_stable_version() { echo "should not be called" >&2; return 1; }
+            secure_curl() {
+                printf '%s\n' "$1" >> '{{capturePath}}'
+                printf 'https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz?signature=example'
+            }
             download_file() { printf '%s\n' "$1" >> '{{capturePath}}'; return 0; }
             validate_checksum() { return 0; }
             install_archive() {
@@ -272,9 +275,39 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
         Assert.Equal(
             [
                 $"{expectedBaseUrl}/aspire-cli-linux-x64.tar.gz",
-                $"{expectedBaseUrl}/aspire-cli-linux-x64.tar.gz.sha512"
+                "https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz",
+                "https://ci.dot.net/public-checksums/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz.sha512"
             ],
             downloads);
+    }
+
+    [Theory]
+    [InlineData("https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.2.tar.gz")]
+    [InlineData("https://aka.ms/dotnet/9/aspire/daily/aspire-cli-linux-x64.tar.gz")]
+    public async Task ChannelInstall_InvalidArchiveRedirect_FailsBeforeDownloading(string resolvedUrl)
+    {
+        using var env = new TestEnvironment();
+        using var cmd = new ScriptFunctionCommand(
+            s_scriptPath,
+            $$"""
+            INSTALL_PATH='{{env.TempDirectory}}'
+            VERSION=''
+            QUALITY='dev'
+            OS='linux'
+            ARCH='x64'
+            DRY_RUN=false
+            secure_curl() { printf '%s' '{{resolvedUrl}}'; }
+            download_file() { echo 'unexpected download'; return 1; }
+            download_and_install_archive '{{env.TempDirectory}}'
+            """,
+            env,
+            _testOutput);
+
+        var result = await cmd.ExecuteAsync();
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("did not resolve to a versioned Aspire build", result.Output);
+        Assert.DoesNotContain("unexpected download", result.Output);
     }
 
     [Fact]

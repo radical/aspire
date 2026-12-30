@@ -279,6 +279,7 @@ secure_curl() {
     local user_agent="${4:-$USER_AGENT}"
     local max_retries="${5:-5}"
     local method="${6:-GET}"
+    local effective_url="${7:-false}"
 
     local curl_args=(
         --fail
@@ -298,6 +299,9 @@ secure_curl() {
     # Add extra args based on method
     if [[ "$method" == "HEAD" ]]; then
         curl_args+=(--silent --head)
+        if [[ "$effective_url" == true ]]; then
+            curl_args+=(--output /dev/null --write-out '%{url_effective}')
+        fi
     else
         curl_args+=(--progress-bar)
     fi
@@ -309,6 +313,32 @@ secure_curl() {
 
     say_verbose "curl ${curl_args[*]} $url"
     curl "${curl_args[@]}" "$url"
+}
+
+resolve_aspire_cli_version() {
+    local url="$1"
+    local rid="$2"
+    local extension="$3"
+    local resolved_url path filename version
+
+    if ! resolved_url=$(secure_curl "$url" /dev/null 60 "$USER_AGENT" 3 "HEAD" true); then
+        say_error "Failed to resolve the CLI archive URL."
+        return 1
+    fi
+
+    # A channel redirect ends at a versioned archive, e.g.
+    # https://.../aspire/17.0.0-preview.1.26509.9/aspire-cli-linux-x64-17.0.0-preview.1.26509.9.tar.gz
+    # Strip any signed-URL query before checking that the directory and filename agree.
+    path="${resolved_url%%[\?#]*}"
+    filename="${path##*/}"
+    path="${path%/*}"
+    version="${path##*/}"
+    if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ || "$filename" != "aspire-cli-${rid}-${version}.${extension}" || "${path%/*}" != */aspire ]]; then
+        say_error "The CLI archive redirect did not resolve to a versioned Aspire build."
+        return 1
+    fi
+
+    printf '%s' "$version"
 }
 
 # Build a compact display string for download messages without exposing the full URL.
@@ -1239,6 +1269,17 @@ download_and_install_archive() {
     fi
     if ! checksum_url=$(construct_aspire_cli_url "$effective_version" "$QUALITY" "$runtimeIdentifier" "$extension" "true"); then
         return 1
+    fi
+
+    if [[ -z "$effective_version" && "$DRY_RUN" != true ]]; then
+        local resolved_version
+        if ! resolved_version=$(resolve_aspire_cli_version "$url" "$runtimeIdentifier" "$extension"); then
+            return 1
+        fi
+        url="https://ci.dot.net/public/aspire/${resolved_version}/aspire-cli-${runtimeIdentifier}-${resolved_version}.${extension}"
+        checksum_url="https://ci.dot.net/public-checksums/aspire/${resolved_version}/aspire-cli-${runtimeIdentifier}-${resolved_version}.${extension}.sha512"
+    elif [[ -z "$effective_version" ]]; then
+        say_info "[DRY RUN] Would resolve the channel archive and download the checksum for the same build"
     fi
 
     filename="${temp_dir}/aspire-cli-${runtimeIdentifier}.${extension}"

@@ -1323,6 +1323,40 @@ function Get-LatestStableVersion {
     return ConvertTo-StableVersion -Version $tagName
 }
 
+function Get-ChannelArchiveVersion {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [string]$Uri,
+        [string]$RuntimeIdentifier,
+        [string]$Extension
+    )
+
+    $response = Invoke-SecureWebRequest -Uri $Uri -Method "Head"
+    # Windows PowerShell and PowerShell 7 expose the final URL on different response types.
+    $archiveUri = $response.BaseResponse.ResponseUri
+    if ($null -eq $archiveUri) {
+        $archiveUri = $response.BaseResponse.RequestMessage.RequestUri
+    }
+    if ($null -eq $archiveUri) {
+        throw "The CLI archive redirect did not provide a destination URL."
+    }
+
+    # For example: /public/aspire/17.0.0-preview.1.26509.9/aspire-cli-linux-x64-17.0.0-preview.1.26509.9.tar.gz
+    # AbsolutePath excludes signed-URL query parameters.
+    $segments = $archiveUri.AbsolutePath.TrimEnd('/').Split('/')
+    if ($segments.Length -lt 3) {
+        throw "The CLI archive redirect did not resolve to a versioned Aspire build."
+    }
+    $version = $segments[-2]
+    if ($segments[-3] -cne "aspire" -or $version -cnotmatch '^[0-9][0-9A-Za-z.+-]*$' -or
+        $segments[-1] -cne "aspire-cli-$RuntimeIdentifier-$version.$Extension") {
+        throw "The CLI archive redirect did not resolve to a versioned Aspire build."
+    }
+
+    return $version
+}
+
 # Enhanced URL construction function with configuration-based URLs
 function Get-AspireCliUrl {
     [CmdletBinding()]
@@ -1526,6 +1560,15 @@ function Install-AspireCli {
             }
         }
         $urls = Get-AspireCliUrl -Version $effectiveVersion -Quality $Quality -RuntimeIdentifier $runtimeIdentifier -Extension $extension
+        if ([string]::IsNullOrWhiteSpace($effectiveVersion) -and -not $WhatIfPreference) {
+            $resolvedVersion = Get-ChannelArchiveVersion -Uri $urls.ArchiveUrl -RuntimeIdentifier $runtimeIdentifier -Extension $extension
+            $versionedFilename = "aspire-cli-$runtimeIdentifier-$resolvedVersion.$extension"
+            $urls.ArchiveUrl = "$($Script:Config.BaseUrls["versioned"])/$resolvedVersion/$versionedFilename"
+            $urls.ChecksumUrl = "$($Script:Config.BaseUrls["versioned-checksums"])/$resolvedVersion/$versionedFilename.sha512"
+        }
+        elseif ([string]::IsNullOrWhiteSpace($effectiveVersion)) {
+            Write-Host "What if: Resolve the channel archive and download the checksum for the same build."
+        }
         $downloadSource = $null
         if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($Quality)) {
             $downloadSource = "the $(ConvertTo-ChannelName -Quality $Quality) channel"

@@ -144,6 +144,11 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
             s_scriptPath,
             $$"""
             function Get-LatestStableVersion { throw 'Release resolution failed.' }
+            function Invoke-SecureWebRequest {
+                [PSCustomObject]@{ BaseResponse = [PSCustomObject]@{
+                    ResponseUri = [Uri]'https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz'
+                } }
+            }
             function Invoke-FileDownload {
                 param(
                     [string]$Uri,
@@ -177,8 +182,8 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
         var downloads = await File.ReadAllLinesAsync(capturePath);
         Assert.Equal(
             [
-                "https://aka.ms/dotnet/9/aspire/ga/daily/aspire-cli-linux-x64.tar.gz",
-                "https://aka.ms/dotnet/9/aspire/ga/daily/aspire-cli-linux-x64.tar.gz.sha512"
+                "https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz",
+                "https://ci.dot.net/public-checksums/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz.sha512"
             ],
             downloads);
     }
@@ -238,11 +243,9 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
     [Theory]
     [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily")]
     [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily")]
-    public async Task NonReleaseQuality_DoesNotCallReleaseResolution(string quality, string expectedBaseUrl)
+    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl)
     {
-        // GitHub release resolution (and therefore the github.com/.../releases/download URL) is
-        // reserved for the stable 'release' quality. dev/staging installs must always use their
-        // aka.ms channel URL and never resolve or land on a GitHub release asset.
+        // dev/staging resolve their archive alias once, then use the same build for both downloads.
         using var env = new TestEnvironment();
         var installPath = Path.Combine(env.TempDirectory, "install");
         var capturePath = Path.Combine(env.TempDirectory, "downloads.txt");
@@ -250,6 +253,13 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
             s_scriptPath,
             $$"""
             function Get-LatestStableVersion { throw 'should not be called' }
+            function Invoke-SecureWebRequest {
+                param([string]$Uri, [string]$Method)
+                Add-Content -Path '{{capturePath}}' -Value $Uri
+                [PSCustomObject]@{ BaseResponse = [PSCustomObject]@{ RequestMessage = [PSCustomObject]@{
+                    RequestUri = [Uri]'https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz?signature=example'
+                } } }
+            }
             function Invoke-FileDownload {
                 param(
                     [string]$Uri,
@@ -285,9 +295,35 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
         Assert.Equal(
             [
                 $"{expectedBaseUrl}/aspire-cli-linux-x64.tar.gz",
-                $"{expectedBaseUrl}/aspire-cli-linux-x64.tar.gz.sha512"
+                "https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz",
+                "https://ci.dot.net/public-checksums/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz.sha512"
             ],
             downloads);
+    }
+
+    [Theory]
+    [InlineData("https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.2.tar.gz")]
+    [InlineData("https://aka.ms/dotnet/9/aspire/daily/aspire-cli-linux-x64.tar.gz")]
+    public async Task ChannelInstall_InvalidArchiveRedirect_FailsBeforeDownloading(string resolvedUrl)
+    {
+        using var env = new TestEnvironment();
+        using var cmd = new ScriptFunctionCommand(
+            s_scriptPath,
+            $$"""
+            function Invoke-SecureWebRequest {
+                [PSCustomObject]@{ BaseResponse = [PSCustomObject]@{ ResponseUri = [Uri]'{{resolvedUrl}}' } }
+            }
+            function Invoke-FileDownload { throw 'unexpected download' }
+            Install-AspireCli -InstallPath '{{env.TempDirectory}}' -Quality 'dev' -OS 'linux' -Architecture 'x64'
+            """,
+            env,
+            _testOutput);
+
+        var result = await cmd.ExecuteAsync();
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("did not resolve to a versioned Aspire build", result.Output);
+        Assert.DoesNotContain("unexpected download", result.Output);
     }
 
     [Fact]
