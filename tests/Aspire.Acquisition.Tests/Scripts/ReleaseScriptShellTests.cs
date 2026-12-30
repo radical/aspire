@@ -231,12 +231,17 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
     }
 
     [Theory]
-    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily")]
-    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily")]
-    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl)
+    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily", true)]
+    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily", false)]
+    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily", true)]
+    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily", false)]
+    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl, bool validChecksum)
     {
         // dev/staging resolve their archive alias once, then use the same build for both downloads.
         using var env = new TestEnvironment();
+        var archive = validChecksum
+            ? await FakeArchiveHelper.CreateFakeArchiveAsync(env.TempDirectory)
+            : await FakeArchiveHelper.CreateFakeArchiveWithBadChecksumAsync(env.TempDirectory);
         var installPath = Path.Combine(env.TempDirectory, "install");
         var tempDir = Path.Combine(env.TempDirectory, "download");
         var capturePath = Path.Combine(env.TempDirectory, "downloads.txt");
@@ -255,8 +260,14 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
                 printf '%s\n' "$1" >> '{{capturePath}}'
                 printf 'https://ci.dot.net/public/aspire/17.0.0-preview.1/aspire-cli-linux-x64-17.0.0-preview.1.tar.gz?signature=example'
             }
-            download_file() { printf '%s\n' "$1" >> '{{capturePath}}'; return 0; }
-            validate_checksum() { return 0; }
+            download_file() {
+                printf '%s\n' "$1" >> '{{capturePath}}'
+                if [[ "$1" == *.sha512 ]]; then
+                    cp '{{archive.ChecksumPath}}' "$2"
+                else
+                    cp '{{archive.ArchivePath}}' "$2"
+                fi
+            }
             install_archive() {
                 mkdir -p "$2"
                 printf '#!/bin/sh\nexit 0\n' > "$2/aspire"
@@ -269,7 +280,17 @@ public class ReleaseScriptShellTests(ITestOutputHelper testOutput)
 
         var result = await cmd.ExecuteAsync();
 
-        result.EnsureSuccessful();
+        if (validChecksum)
+        {
+            result.EnsureSuccessful();
+            Assert.True(File.Exists(Path.Combine(installPath, "aspire")));
+        }
+        else
+        {
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains("Checksum validation failed", result.Output);
+            Assert.False(Directory.Exists(installPath));
+        }
         Assert.DoesNotContain("should not be called", result.Output);
         var downloads = await File.ReadAllLinesAsync(capturePath);
         Assert.Equal(

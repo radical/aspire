@@ -241,12 +241,17 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
     }
 
     [Theory]
-    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily")]
-    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily")]
-    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl)
+    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily", true)]
+    [InlineData("dev", "https://aka.ms/dotnet/9/aspire/daily", false)]
+    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily", true)]
+    [InlineData("staging", "https://aka.ms/dotnet/9/aspire/rc/daily", false)]
+    public async Task ChannelInstall_ArchiveAndChecksumUseSameResolvedBuild(string quality, string expectedBaseUrl, bool validChecksum)
     {
         // dev/staging resolve their archive alias once, then use the same build for both downloads.
         using var env = new TestEnvironment();
+        var archive = validChecksum
+            ? await FakeArchiveHelper.CreateFakeArchiveAsync(env.TempDirectory)
+            : await FakeArchiveHelper.CreateFakeArchiveWithBadChecksumAsync(env.TempDirectory);
         var installPath = Path.Combine(env.TempDirectory, "install");
         var capturePath = Path.Combine(env.TempDirectory, "downloads.txt");
         using var cmd = new ScriptFunctionCommand(
@@ -269,9 +274,9 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
                     [int]$MaxRetries
                 )
                 Add-Content -Path '{{capturePath}}' -Value $Uri
-                Set-Content -Path $OutputPath -Value 'fake'
+                $source = if ($Uri.EndsWith('.sha512')) { '{{archive.ChecksumPath}}' } else { '{{archive.ArchivePath}}' }
+                Copy-Item -Path $source -Destination $OutputPath
             }
-            function Test-FileChecksum {}
             function Expand-AspireCliArchive {
                 param(
                     [string]$ArchiveFile,
@@ -289,7 +294,17 @@ public class ReleaseScriptPowerShellTests(ITestOutputHelper testOutput)
 
         var result = await cmd.ExecuteAsync();
 
-        result.EnsureSuccessful();
+        if (validChecksum)
+        {
+            result.EnsureSuccessful();
+            Assert.True(File.Exists(Path.Combine(installPath, "aspire")));
+        }
+        else
+        {
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains("Checksum validation failed", result.Output);
+            Assert.False(Directory.Exists(installPath));
+        }
         Assert.DoesNotContain("should not be called", result.Output);
         var downloads = await File.ReadAllLinesAsync(capturePath);
         Assert.Equal(
