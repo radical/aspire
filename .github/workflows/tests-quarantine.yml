@@ -1,11 +1,13 @@
 # Executes quarantined tests
 #
 # COPILOT INSTRUCTIONS:
-# - Keep the shared 'paths:' entries (specialized-test-runner.yml,
-#   run-tests.yml, build-cli-e2e-image.yml, and the
-#   non-blocking result verifier, result bundle, and artifact metadata scripts)
-#   in sync across tests-outerloop.yml and tests-quarantine.yml.
-#   Each workflow also lists itself.
+# - Keep the shared 'paths:' entries in sync across both workflows:
+#   specialized-test-runner.yml, run-tests.yml, parse-command-line.py,
+#   build-cli-e2e-image.yml, create-specialized-test-results-bundle.ps1,
+#   write-test-artifact-metadata.ps1, verify-nonblocking-test-results.ps1,
+#   and CITestsProperties.props.
+#   Each workflow also lists itself; only Outerloop lists
+#   filter-nonblocking-test-artifacts.sh.
 # - Validate that each path exists in the repository before adding or
 #   updating the list
 # - No external YAML file is used—only the workflow YAMLs themselves
