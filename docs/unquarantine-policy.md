@@ -2,7 +2,7 @@
 
 ## Overview
 
-Tests that have been quarantined (marked with `[QuarantinedTest]`) must meet strict criteria before they can be unquarantined. A code fix alone is not sufficient — the test must demonstrate sustained reliability across all platforms.
+Tests that have been quarantined (marked with `[QuarantinedTest]`) must meet strict criteria before they can be unquarantined. A code fix alone is not sufficient — the test must demonstrate sustained reliability across every platform its project runs on.
 
 ## Policy
 
