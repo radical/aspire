@@ -8,7 +8,7 @@ Tests that have been quarantined (marked with `[QuarantinedTest]`) must meet str
 
 A quarantined test can be unquarantined when it has **zero failures across ALL operating systems (Windows, Linux, macOS) for at least 21 consecutive days** in the quarantine CI runs.
 
-The quarantine CI workflow (`tests-quarantine.yml`) runs every 6 hours. The failure tracking data in each test's GitHub issue (linked from meta-issue https://github.com/microsoft/aspire/issues/8813) records per-OS pass/fail rates.
+The quarantine CI workflow (`tests-quarantine.yml`) runs every 2 hours (`0 */2 * * *`). The failure tracking data in each test's GitHub issue (linked from meta-issue https://github.com/microsoft/aspire/issues/8813) records per-OS pass/fail rates. Each run also publishes a `quarantine-test-results-run-<run-id>-attempt-<attempt>` artifact containing TRX files and a manifest, retained for 30 days. Check the manifest for missing, inherited, or unknown lane results before assessing a clean window.
 
 ## What This Means for Fixing Flaky Tests
 
@@ -23,7 +23,7 @@ The test will continue running in the quarantine CI. If your fix is correct, the
 
 ## Why 21 Days?
 
-Some flaky tests fail rarely (1-5% rate) or only under specific conditions (load, time-of-day, runner hardware). A 21-day window with runs every 6 hours provides ~84 data points per OS (~252 total), giving high confidence that the fix is durable.
+Some flaky tests fail rarely (1-5% rate) or only under specific conditions (load, time-of-day, runner hardware). A 21-day window with runs every 2 hours provides up to ~252 data points per OS (~756 total), giving high confidence that the fix is durable.
 
 ## Exceptions
 

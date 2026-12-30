@@ -126,7 +126,7 @@ The steps below are sequential and gated. Complete each step fully before moving
 6. Apply a fix. Try local verification first with `run-test-repeatedly.sh`/`.ps1`, then **always validate on CI** as final verification.
 7. Clean up: close investigation branch, create clean fix PR
 
-**Prefer analyzing existing data first.** The quarantine CI runs every 6 hours and the tracking issue links to runs with failures. These logs are often sufficient to diagnose the root cause, but CI reproduction should still be attempted to establish a baseline failure rate.
+**Prefer analyzing existing data first.** The quarantine CI runs every 2 hours (`0 */2 * * *`) and the tracking issue links to runs with failures. These logs are often sufficient to diagnose the root cause, but CI reproduction should still be attempted to establish a baseline failure rate.
 
 ## Step 1: Gather Failure Data
 
@@ -205,7 +205,7 @@ Before proceeding to Step 1.5, confirm you have:
 
 ## Step 1.5: Analyze Existing Quarantine Failure Logs
 
-Before running a separate reproduction, check if existing quarantine CI logs already contain the information you need. The quarantine workflow runs every 6 hours, and the tracking issue links to recent failures.
+Before running a separate reproduction, check if existing quarantine CI logs already contain the information you need. The quarantine workflow runs every 2 hours (`0 */2 * * *`), and the tracking issue links to recent failures.
 
 ### Finding Failure Logs from Quarantine Runs
 
