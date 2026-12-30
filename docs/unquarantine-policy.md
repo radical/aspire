@@ -6,7 +6,9 @@ Tests that have been quarantined (marked with `[QuarantinedTest]`) must meet str
 
 ## Policy
 
-A quarantined test can be unquarantined when it has **zero failures across ALL operating systems (Windows, Linux, macOS) for at least 21 consecutive days** in the quarantine CI runs.
+A quarantined test can be unquarantined when it has **zero failures on every operating system its test project runs on in the quarantine CI runs, for at least 21 consecutive days**.
+
+The OSes a project runs on come from its `RunOnGithubActionsWindows`, `RunOnGithubActionsLinux`, and `RunOnGithubActionsMacOS` properties (Windows and Linux default to on in `eng/Testing.props`; macOS defaults to off in `eng/Testing.targets`). `eng/SpecializedTestRunsheetBuilderBase.targets` emits a quarantine runsheet entry for an OS only when that property is `true`. For example, `tests/Aspire.Hosting.Tests` does not set `RunOnGithubActionsMacOS`, so it has no macOS quarantine job and its window covers Windows and Linux only. A missing OS that the project does run on still blocks unquarantining.
 
 The quarantine CI workflow (`tests-quarantine.yml`) runs every 6 hours. The failure tracking data in each test's GitHub issue (linked from meta-issue https://github.com/microsoft/aspire/issues/8813) records per-OS pass/fail rates.
 
@@ -23,7 +25,7 @@ The test will continue running in the quarantine CI. If your fix is correct, the
 
 ## Why 21 Days?
 
-Some flaky tests fail rarely (1-5% rate) or only under specific conditions (load, time-of-day, runner hardware). A 21-day window with runs every 6 hours provides ~84 data points per OS (~252 total), giving high confidence that the fix is durable.
+Some flaky tests fail rarely (1-5% rate) or only under specific conditions (load, time-of-day, runner hardware). A 21-day window with runs every 6 hours provides ~84 data points per OS (~168 for a Windows and Linux project, ~252 when macOS is also enabled), giving high confidence that the fix is durable.
 
 ## Exceptions
 
